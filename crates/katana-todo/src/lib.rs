@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
@@ -139,8 +140,32 @@ pub fn import_legacy_if_needed(dest: &Path) -> Result<bool, TodoError> {
     import_copy(&legacy_todo_cli_path(), dest)
 }
 
+fn contains_ignore_case(hay: &str, needle: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && hay.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = hay.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+#[derive(Default)]
+struct TaskCache {
+    data_version: i64,
+    tasks: Option<Vec<Task>>,
+}
+
 pub struct Store {
     conn: Connection,
+    cache: Mutex<TaskCache>,
 }
 
 impl Store {
@@ -153,6 +178,10 @@ impl Store {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -256;
+            PRAGMA mmap_size = 0;
+            PRAGMA wal_autocheckpoint = 100;
+            PRAGMA journal_size_limit = 1048576;
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -173,7 +202,69 @@ impl Store {
             ",
         )?;
         conn.execute_batch("PRAGMA user_version = 1;")?;
-        Ok(Self { conn })
+
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum != 2 || freelist > 256 {
+            let _ = conn.execute_batch(
+                "
+                PRAGMA auto_vacuum = INCREMENTAL;
+                VACUUM;
+                PRAGMA wal_checkpoint(TRUNCATE);
+                PRAGMA shrink_memory;
+                ",
+            );
+        }
+
+        Ok(Self {
+            conn,
+            cache: Mutex::new(TaskCache::default()),
+        })
+    }
+
+    fn data_version(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    fn invalidate_cache(&self) {
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        g.tasks = None;
+    }
+
+    fn with_cached<R>(&self, f: impl FnOnce(&[Task]) -> R) -> Result<R, TodoError> {
+        let ver = self.data_version();
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if g.tasks.is_none() || g.data_version != ver {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, title, description, status, priority, progress, tags, due_date, position
+                 FROM tasks ORDER BY position ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], row_task)?;
+            let mut tasks: Vec<Task> = rows.collect::<Result<Vec<_>, _>>()?;
+            tasks.shrink_to_fit();
+            g.tasks = Some(tasks);
+            g.data_version = ver;
+        }
+        Ok(f(g.tasks.as_deref().unwrap_or(&[])))
+    }
+
+    /// Release unused SQLite pages when idle.
+    pub fn release_memory(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA incremental_vacuum(32); PRAGMA shrink_memory;");
     }
 
     pub fn open_default() -> Result<(Self, PathBuf), TodoError> {
@@ -222,6 +313,7 @@ impl Store {
             ],
         )?;
         let id = self.conn.last_insert_rowid();
+        self.invalidate_cache();
         self.get(id)?.ok_or(TodoError::NotFound(id))
     }
 
@@ -243,29 +335,17 @@ impl Store {
     }
 
     pub fn list_status(&self, statuses: &[&str]) -> Result<Vec<Task>, TodoError> {
-        let placeholders = statuses
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT id, title, description, status, priority, progress, tags, due_date, position
-             FROM tasks WHERE status IN ({placeholders}) ORDER BY position ASC, id ASC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params = rusqlite::params_from_iter(statuses.iter().copied());
-        let rows = stmt.query_map(params, row_task)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.with_cached(|tasks| {
+            tasks
+                .iter()
+                .filter(|t| statuses.contains(&t.status.as_str()))
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn list_all(&self) -> Result<Vec<Task>, TodoError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, description, status, priority, progress, tags, due_date, position
-             FROM tasks ORDER BY position ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], row_task)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.with_cached(|tasks| tasks.to_vec())
     }
 
     /// Inclusive progress range. Bounds are integers 0–100; the query text is never interpolated.
@@ -273,24 +353,31 @@ impl Store {
         if !(0..=100).contains(&lo) || !(0..=100).contains(&hi) || lo > hi {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, description, status, priority, progress, tags, due_date, position
-             FROM tasks WHERE progress BETWEEN ?1 AND ?2
-             ORDER BY position ASC, id ASC",
-        )?;
-        let rows = stmt.query_map(params![lo, hi], row_task)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.with_cached(|tasks| {
+            tasks
+                .iter()
+                .filter(|t| t.progress >= lo && t.progress <= hi)
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn search(&self, q: &str) -> Result<Vec<Task>, TodoError> {
-        let like = format!("%{q}%");
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, description, status, priority, progress, tags, due_date, position
-             FROM tasks WHERE title LIKE ?1 OR description LIKE ?1
-             ORDER BY position ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([&like], row_task)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let needle_lower = if q.is_ascii() {
+            q.to_ascii_lowercase()
+        } else {
+            q.to_lowercase()
+        };
+        self.with_cached(|tasks| {
+            tasks
+                .iter()
+                .filter(|t| {
+                    contains_ignore_case(&t.title, q, &needle_lower)
+                        || contains_ignore_case(&t.description, q, &needle_lower)
+                })
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn update_fields(
@@ -319,6 +406,7 @@ impl Store {
              updated_at=datetime('now') WHERE id=?5",
             params![t.title, t.description, t.priority, t.due_date, id],
         )?;
+        self.invalidate_cache();
         self.get(id)?.ok_or(TodoError::NotFound(id))
     }
 
@@ -350,6 +438,7 @@ impl Store {
                 params![status.as_str(), prog, id],
             )?;
         }
+        self.invalidate_cache();
         self.get(id)?.ok_or(TodoError::NotFound(id))
     }
 
@@ -367,8 +456,11 @@ impl Store {
 
     pub fn delete(&self, id: i64, renumber: bool) -> Result<bool, TodoError> {
         let n = self.conn.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
-        if n > 0 && renumber {
-            self.renumber()?;
+        if n > 0 {
+            self.invalidate_cache();
+            if renumber {
+                self.renumber()?;
+            }
         }
         Ok(n > 0)
     }
@@ -378,8 +470,11 @@ impl Store {
             "DELETE FROM tasks WHERE status IN ('completed', 'cancelled')",
             [],
         )?;
-        if n > 0 && renumber {
-            self.renumber()?;
+        if n > 0 {
+            self.invalidate_cache();
+            if renumber {
+                self.renumber()?;
+            }
         }
         Ok(n)
     }
@@ -423,6 +518,7 @@ impl Store {
             params![tasks.len() as i64],
         );
         tx.commit()?;
+        self.invalidate_cache();
         Ok(mapping)
     }
 
@@ -458,6 +554,7 @@ impl Store {
                 params![(i as i64) + 1, t.id],
             )?;
         }
+        self.invalidate_cache();
         self.renumber()?;
         self.get((new_idx as i64) + 1)?
             .ok_or(TodoError::NotFound((new_idx as i64) + 1))
@@ -791,5 +888,35 @@ mod tests {
         assert_eq!(done.progress, 100);
         assert_eq!(done.status, "completed");
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn cache_invalidates_across_local_and_external_writes_and_release_memory() {
+        let path = tmp_db();
+        let s1 = Store::open(&path).unwrap();
+        s1.add("First", "desc alpha", Priority::Medium, Status::Pending, 0, "[]", None)
+            .unwrap();
+        assert_eq!(s1.list_active().unwrap().len(), 1);
+        assert_eq!(s1.search("ALPHA").unwrap().len(), 1);
+
+        // External connection (simulating `katana todo add` CLI process)
+        let s2 = Store::open(&path).unwrap();
+        s2.add("From CLI", "", Priority::High, Status::Pending, 25, "[]", None)
+            .unwrap();
+
+        // PRAGMA data_version triggers automatic cache refresh in s1
+        let active = s1.list_active().unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|t| t.title == "From CLI"));
+        assert_eq!(s1.list_progress(20, 30).unwrap().len(), 1);
+
+        s1.release_memory();
+        assert_eq!(s1.list_all().unwrap().len(), 2);
+
+        drop(s2);
+        drop(s1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
     }
 }

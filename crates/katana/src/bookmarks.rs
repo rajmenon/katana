@@ -3,11 +3,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub title: String,
     pub url: String,
-    pub source: String,
+    pub source: &'static str,
 }
 
 pub fn load_browser_bookmarks() -> Vec<Bookmark> {
@@ -32,10 +34,12 @@ pub fn load_browser_bookmarks() -> Vec<Bookmark> {
                 out.push(b);
             }
             if out.len() >= 2500 {
+                out.shrink_to_fit();
                 return out;
             }
         }
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -116,52 +120,70 @@ fn load_edge() -> Vec<Bookmark> {
     )
 }
 
-fn chrome_family(source: &str, path: PathBuf) -> Vec<Bookmark> {
+fn chrome_family(source: &'static str, path: PathBuf) -> Vec<Bookmark> {
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
     parse_chromium_bookmarks(source, &raw)
 }
 
-pub fn parse_chromium_bookmarks(source: &str, json: &str) -> Vec<Bookmark> {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+#[derive(Deserialize)]
+struct ChromiumFile {
+    roots: Option<ChromiumRoots>,
+}
+
+#[derive(Deserialize)]
+struct ChromiumRoots {
+    bookmark_bar: Option<ChromiumNode>,
+    other: Option<ChromiumNode>,
+    synced: Option<ChromiumNode>,
+}
+
+#[derive(Deserialize)]
+struct ChromiumNode {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    children: Vec<ChromiumNode>,
+}
+
+pub fn parse_chromium_bookmarks(source: &'static str, json: &str) -> Vec<Bookmark> {
+    let Ok(file) = serde_json::from_str::<ChromiumFile>(json) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(roots) = v.get("roots") {
-        for key in ["bookmark_bar", "other", "synced"] {
-            if let Some(node) = roots.get(key) {
-                walk_chromium(source, node, &mut out);
-            }
+    if let Some(roots) = file.roots {
+        for node in [roots.bookmark_bar, roots.other, roots.synced]
+            .into_iter()
+            .flatten()
+        {
+            walk_chromium(source, node, &mut out);
         }
     }
     out
 }
 
-fn walk_chromium(source: &str, node: &serde_json::Value, out: &mut Vec<Bookmark>) {
+fn walk_chromium(source: &'static str, node: ChromiumNode, out: &mut Vec<Bookmark>) {
     if out.len() >= 2500 {
         return;
     }
-    let ty = node.get("type").and_then(|t| t.as_str()).unwrap_or("");
-    if ty == "url" {
-        let url = node.get("url").and_then(|u| u.as_str()).unwrap_or("");
-        if url.starts_with("http://") || url.starts_with("https://") {
-            let title = node
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or(url)
-                .to_string();
-            out.push(Bookmark {
-                title,
-                url: url.to_string(),
-                source: source.into(),
-            });
+    if node.kind == "url" {
+        if let Some(url) = node.url {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                let title = node.name.unwrap_or_else(|| url.clone());
+                out.push(Bookmark { title, url, source });
+            }
         }
         return;
     }
-    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
-        for c in children {
-            walk_chromium(source, c, out);
+    for c in node.children {
+        walk_chromium(source, c, out);
+        if out.len() >= 2500 {
+            return;
         }
     }
 }
@@ -225,6 +247,7 @@ fn read_firefox_places(path: &Path) -> Vec<Bookmark> {
     let Ok(conn) = rusqlite::Connection::open_with_flags(&uri, flags) else {
         return Vec::new();
     };
+    let _ = conn.execute_batch("PRAGMA cache_size = -128; PRAGMA mmap_size = 0;");
     let Ok(mut stmt) = conn.prepare(
         "SELECT COALESCE(b.title, p.title, p.url), p.url
          FROM moz_bookmarks b
@@ -238,7 +261,7 @@ fn read_firefox_places(path: &Path) -> Vec<Bookmark> {
         Ok(Bookmark {
             title: r.get::<_, String>(0)?,
             url: r.get::<_, String>(1)?,
-            source: "Firefox".into(),
+            source: "Firefox",
         })
     });
     match rows {
@@ -263,8 +286,14 @@ fn walk_favorites(dir: &Path, out: &mut Vec<Bookmark>, depth: u8) {
         return;
     };
     for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = ent.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             walk_favorites(&p, out, depth + 1);
             continue;
         }
@@ -274,6 +303,9 @@ fn walk_favorites(dir: &Path, out: &mut Vec<Bookmark>, depth: u8) {
         }
         if let Some(b) = parse_url_file(&p) {
             out.push(b);
+            if out.len() >= 2500 {
+                return;
+            }
         }
     }
 }
@@ -296,7 +328,7 @@ pub fn parse_url_contents(title: String, raw: &str) -> Option<Bookmark> {
                 return Some(Bookmark {
                     title,
                     url: url.to_string(),
-                    source: "Favorites".into(),
+                    source: "Favorites",
                 });
             }
         }

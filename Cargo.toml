@@ -30,6 +30,24 @@ panic = "unwind"
 strip = true
 opt-level = "z"
 
+[profile.release.package.katana-index]
+opt-level = 3
+
+[profile.release.package.katana-core]
+opt-level = 3
+
+[profile.release.package.nucleo-matcher]
+opt-level = 3
+
+[profile.release.package.katana-shot]
+opt-level = 3
+
+[profile.release.package.regex]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
 [profile.release-fast]
 inherits = "release"
 opt-level = 3

@@ -24,6 +24,10 @@ pub enum Outcome {
     OpenStudio(&'static str),
     /// Clipboard already set; UI restores the previous window and sends Ctrl+V.
     Paste,
+    /// Hide overlay and bring the target HWND to foreground.
+    FocusWindow(isize),
+    /// Hide overlay and show a tray toast notification.
+    Toast { title: String, text: String },
     /// Shell command finished with a non-zero exit (overlay should blink).
     CmdFailed { exit: i32, cmdline: String },
 }
@@ -138,27 +142,54 @@ impl Launcher {
     }
 
     fn search_limit(&self, raw: &str) -> usize {
-        if crate::search::is_file_blade(raw) {
+        if crate::search::parse_browse_query(raw).is_some() {
+            512
+        } else if crate::search::is_file_blade(raw) {
             crate::search::FILE_SEARCH_LIMIT
         } else if crate::search::is_clip_blade(raw) {
             // Include every stored clip so wheel/scrollbar can reach the oldest.
             self.clip_history_limit.max(24)
         } else if crate::search::todo_list_mode(raw) {
             512
+        } else if crate::search::is_win_blade(raw) {
+            64
         } else {
             24
         }
     }
 
     pub fn set_query(&mut self, raw: &str) -> Vec<Hit> {
-        self.set_query_keep_caret(raw, raw.chars().count())
+        self.update_query(raw);
+        self.hits.clone()
     }
 
+    pub fn update_query(&mut self, raw: &str) {
+        self.update_query_keep_caret(raw, raw.chars().count());
+    }
+
+    #[allow(dead_code)]
     pub fn set_query_keep_caret(&mut self, raw: &str, caret: usize) -> Vec<Hit> {
+        self.update_query_keep_caret(raw, caret);
+        self.hits.clone()
+    }
+
+    pub fn update_query_keep_caret(&mut self, raw: &str, caret: usize) {
         self.todo_input = None;
         self.tab_active = false;
         self.query = raw.to_string();
         self.caret = crate::search::clamp_caret(self.query.chars().count(), caret);
+        if crate::search::is_win_blade(raw) {
+            if self.engine.win_snapshot.is_none() {
+                self.engine.refresh_windows();
+            }
+        } else if self.engine.win_snapshot.is_some() {
+            self.engine.clear_window_snapshot();
+        }
+        if let Some((dir, _)) = crate::search::parse_browse_query(raw) {
+            self.engine.ensure_browse_dir(&dir);
+        } else if self.engine.browse_cache.is_some() {
+            self.engine.clear_browse_cache();
+        }
         let limit = self.search_limit(raw);
         let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.engine
@@ -171,7 +202,20 @@ impl Launcher {
         self.file_scroll = 0;
         self.apply_file_sort();
         self.ensure_file_scroll();
-        self.hits.clone()
+    }
+
+    /// Release transient UI buffers & SQLite page caches when hidden to tray.
+    pub fn on_hide(&mut self) {
+        self.clip_preview = None;
+        self.engine.clear_window_snapshot();
+        self.engine.clear_browse_cache();
+        self.engine.files.clear_search_cache();
+        if self.hits.capacity() > 32 {
+            self.hits.clear();
+            self.hits.shrink_to_fit();
+        }
+        self.clips.release_memory();
+        self.todos.release_memory();
     }
 
     fn apply_file_sort(&mut self) {
@@ -264,7 +308,7 @@ impl Launcher {
                 *buf = s;
             }
             None => {
-                self.set_query_keep_caret(&s, self.caret);
+                self.update_query_keep_caret(&s, self.caret);
             }
         }
     }
@@ -288,7 +332,7 @@ impl Launcher {
         let Some(q) = katana_core::paste_url_arg(&self.query, &self.engine.keywords, raw) else {
             return false;
         };
-        self.set_query(&q);
+        self.update_query(&q);
         true
     }
 
@@ -370,7 +414,7 @@ impl Launcher {
             0
         };
         let name = names[idx].clone();
-        self.set_query(&format!("{name} "));
+        self.update_query(&format!("{name} "));
         self.tab_active = true;
         self.tab_stem = stem;
         self.tab_index = idx;
@@ -418,7 +462,7 @@ impl Launcher {
     }
 
     pub fn execute_query(&mut self, raw: &str) -> Result<Outcome, String> {
-        self.set_query(raw);
+        self.update_query(raw);
         self.execute_current()
     }
 
@@ -441,6 +485,17 @@ impl Launcher {
                 self.remember_keyword(&name);
                 let kw = find_keyword(&self.engine.keywords, &name)
                     .ok_or_else(|| format!("unknown keyword {name}"))?;
+                // Local folder keywords (e.g. `downloads`, `documents`) drill in inside Katana.
+                if arg.is_none() && kw.args.is_none() {
+                    if let Some(p) = &kw.path {
+                        let pb = std::path::Path::new(p);
+                        if pb.is_dir() {
+                            let q = crate::search::browse_query_for_dir(pb);
+                            self.update_query(&q);
+                            return Ok(Outcome::Listed(self.hits.clone()));
+                        }
+                    }
+                }
                 let clip = self
                     .clips
                     .list(1)
@@ -467,6 +522,9 @@ impl Launcher {
             Route::EditKeywords => Ok(Outcome::OpenStudio("shortcuts")),
             Route::EditTodos => Ok(Outcome::OpenStudio("todos")),
             Route::KeepAwake => self.toggle_awake(),
+            Route::Pin | Route::Opacity { .. } | Route::Windows { .. } => {
+                self.execute_selected_hit()
+            }
             Route::Clip { query } if crate::search::is_clip_clear_cmd(&query) => {
                 self.clear_clips()
             }
@@ -506,7 +564,7 @@ impl Launcher {
             } else {
                 cmd.to_string()
             };
-            self.set_query(&q);
+            self.update_query(&q);
             return Ok(Outcome::Listed(self.hits.clone()));
         }
         if let Some(url) = hit.id.strip_prefix("bm:") {
@@ -515,6 +573,13 @@ impl Launcher {
         match hit.kind {
             katana_core::HitKind::Keyword => self.execute_query(&hit.title),
             katana_core::HitKind::App | katana_core::HitKind::File => {
+                if hit.id == "dir:.." {
+                    let up = crate::search::parse_browse_query(&self.query)
+                        .map(|(dir, _)| crate::search::browse_parent_query(&dir))
+                        .unwrap_or_else(|| "/f".into());
+                    self.update_query(&up);
+                    return Ok(Outcome::Listed(self.hits.clone()));
+                }
                 let path = crate::search::launch_path(&hit)
                     .or_else(|| {
                         if hit.subtitle.contains('\\') {
@@ -524,6 +589,11 @@ impl Launcher {
                         }
                     })
                     .ok_or_else(|| "no path for that item".to_string())?;
+                if hit.kind == katana_core::HitKind::File && hit.is_dir {
+                    let q = crate::search::browse_query_for_dir(std::path::Path::new(&path));
+                    self.update_query(&q);
+                    return Ok(Outcome::Listed(self.hits.clone()));
+                }
                 self.run_action(&ResolvedAction::Launch {
                     path,
                     args: Vec::new(),
@@ -541,7 +611,96 @@ impl Launcher {
                 admin: false,
             }),
             katana_core::HitKind::Shot => Ok(Outcome::NeedCapture(ShotMode::Region)),
+            katana_core::HitKind::Window => self.execute_window_hit(&hit),
         }
+    }
+
+    /// `Shift+Enter`: open selected folder in Explorer, or select file/app in Explorer.
+    pub fn execute_in_explorer(&mut self) -> Result<Outcome, String> {
+        let route = self.engine.route_str(&self.query);
+        let path: Option<String> = match route {
+            Route::Keyword { name, .. } => find_keyword(&self.engine.keywords, &name)
+                .and_then(|kw| kw.path.clone()),
+            _ => match self.hits.get(self.selected) {
+                Some(hit) if hit.id == "dir:.." => crate::search::parse_browse_query(&self.query)
+                    .map(|(dir, _)| dir.to_string_lossy().into_owned()),
+                Some(hit) => crate::search::launch_path(hit),
+                None => crate::search::parse_browse_query(&self.query)
+                    .map(|(dir, _)| dir.to_string_lossy().into_owned()),
+            },
+        };
+        let path = path.ok_or_else(|| "no file or folder to open in Explorer".to_string())?;
+        if self.dry_run {
+            return Ok(Outcome::Ran(format!("explorer:{path}")));
+        }
+        crate::exec::open_in_explorer(std::path::Path::new(&path))?;
+        Ok(Outcome::Ran(format!("explorer:{path}")))
+    }
+
+    fn execute_window_hit(&self, hit: &katana_core::Hit) -> Result<Outcome, String> {
+        if hit.id == "win:err" {
+            return Err(hit.subtitle.clone());
+        }
+        if let Some(raw) = hit.id.strip_prefix("winpin:") {
+            let hwnd = raw.parse::<isize>().map_err(|_| "invalid window handle".to_string())?;
+            if self.dry_run {
+                return Ok(Outcome::Ran(format!("toggle_topmost:{hwnd}")));
+            }
+            let res = crate::window_ops::toggle_topmost(hwnd).map_err(|e| e.user_message())?;
+            return Ok(Outcome::Toast {
+                title: if res.is_topmost {
+                    "Pinned on top".into()
+                } else {
+                    "Unpinned".into()
+                },
+                text: res.title,
+            });
+        }
+        if let Some(rest) = hit.id.strip_prefix("winalpha:") {
+            let mut parts = rest.splitn(2, ':');
+            let hwnd = parts
+                .next()
+                .and_then(|s| s.parse::<isize>().ok())
+                .ok_or_else(|| "invalid window handle".to_string())?;
+            let pct = parts
+                .next()
+                .and_then(|s| s.parse::<u8>().ok())
+                .ok_or_else(|| "invalid opacity value".to_string())?;
+            if self.dry_run {
+                return Ok(Outcome::Ran(format!("set_opacity:{hwnd}:{pct}")));
+            }
+            let res = crate::window_ops::set_opacity_pct(hwnd, pct).map_err(|e| e.user_message())?;
+            return Ok(Outcome::Toast {
+                title: format!("Opacity {}%", res.opacity_pct),
+                text: res.title,
+            });
+        }
+        if let Some(raw) = hit.id.strip_prefix("win:") {
+            let hwnd = raw.parse::<isize>().map_err(|_| "invalid window handle".to_string())?;
+            return Ok(Outcome::FocusWindow(hwnd));
+        }
+        Err("unknown window action".into())
+    }
+
+    pub fn selected_window_hwnd(&self) -> Option<isize> {
+        self.hits
+            .get(self.selected)
+            .and_then(|h| h.id.strip_prefix("win:"))
+            .and_then(|s| s.parse::<isize>().ok())
+    }
+
+    pub fn refresh_windows_keeping(&mut self, keep_hwnd: isize, fallback_idx: usize) {
+        let q = self.query.clone();
+        let caret = self.caret;
+        self.engine.refresh_windows();
+        self.update_query_keep_caret(&q, caret);
+        let want_id = format!("win:{keep_hwnd}");
+        if let Some(idx) = self.hits.iter().position(|h| h.id == want_id) {
+            self.selected = idx;
+        } else if !self.hits.is_empty() {
+            self.selected = fallback_idx.min(self.hits.len() - 1);
+        }
+        self.ensure_file_scroll();
     }
 
     fn execute_todo(&mut self, rest: &str) -> Result<Outcome, String> {
@@ -713,7 +872,7 @@ impl Launcher {
         match crate::search::parent_query(&self.query) {
             None => true,
             Some(q) => {
-                self.set_query(&q);
+                self.update_query(&q);
                 false
             }
         }
@@ -1044,6 +1203,7 @@ pub fn well_known_folder_hits() -> Vec<Hit> {
         .collect()
 }
 
+#[allow(dead_code)]
 pub fn matching_folder_hits(query: &str) -> Vec<Hit> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -1597,6 +1757,111 @@ mod tests {
         l.page_files(true);
         assert!(l.selected > 15);
         assert!(l.file_scroll > 0);
+    }
+
+    #[test]
+    fn window_hits_dispatch_and_go_back_cleanly() {
+        let mut l = launch();
+        l.set_query("/win chrome");
+        assert!(!l.go_back());
+        assert_eq!(l.query, "/win");
+        assert!(!l.go_back());
+        assert!(l.query.is_empty());
+
+        l.set_query("/alpha 70");
+        assert!(!l.go_back());
+        assert_eq!(l.query, "/alpha");
+        assert!(!l.go_back());
+        assert!(l.query.is_empty());
+
+        l.set_query("/pin");
+        assert!(!l.go_back());
+        assert!(l.query.is_empty());
+
+        // Direct hit execution in dry-run mode
+        l.query = "/win".into();
+        l.hits = vec![Hit::new("win:1234", "Editor", "100% · Code.exe", 1.0, katana_core::HitKind::Window)];
+        l.selected = 0;
+        assert_eq!(l.selected_window_hwnd(), Some(1234));
+        match l.execute_current().unwrap() {
+            Outcome::FocusWindow(1234) => {}
+            other => panic!("{other:?}"),
+        }
+
+        l.query = "/pin".into();
+        l.hits = vec![Hit::new("winpin:1234", "Pin on top", "↵ keep window always on top", 1.0, katana_core::HitKind::Window)];
+        l.selected = 0;
+        match l.execute_current().unwrap() {
+            Outcome::Ran(s) => assert_eq!(s, "toggle_topmost:1234"),
+            other => panic!("{other:?}"),
+        }
+
+        l.query = "/alpha 70".into();
+        l.hits = vec![Hit::new("winalpha:1234:70", "Set opacity 70%", "↵ apply", 1.0, katana_core::HitKind::Window)];
+        l.selected = 0;
+        match l.execute_current().unwrap() {
+            Outcome::Ran(s) => assert_eq!(s, "set_opacity:1234:70"),
+            other => panic!("{other:?}"),
+        }
+
+        // /win snapshot populates on entry, clears on leave & on_hide
+        l.update_query("/win");
+        assert!(l.engine.win_snapshot.is_some());
+        l.update_query("/win zzz");
+        assert!(l.engine.win_snapshot.is_some());
+        l.on_hide();
+        assert!(l.engine.win_snapshot.is_none());
+        assert!(l.clip_preview.is_none());
+    }
+
+    #[test]
+    fn folder_enter_drills_in_and_shift_enter_opens_explorer() {
+        let root = tmp("browse-ln");
+        let sub = root.join("SubFolder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut l = launch();
+        l.engine.files.insert_full("SubFolder", &sub.to_string_lossy(), None, true);
+        l.set_query("/f SubFolder");
+        // Enter on folder drills in inside Katana instead of opening Explorer
+        match l.execute_current().unwrap() {
+            Outcome::Listed(hits) => {
+                assert!(l.query.starts_with("/f "), "{}", l.query);
+                assert!(l.query.ends_with('\\'), "{}", l.query);
+                assert_eq!(hits[0].id, "dir:..");
+                assert!(hits.iter().any(|h| h.title == "notes.txt"), "{hits:?}");
+            }
+            other => panic!("expected inline folder browse, got {other:?}"),
+        }
+
+        // Shift+Enter on file targets Explorer with exact file path
+        l.selected = l.hits.iter().position(|h| h.title == "notes.txt").unwrap();
+        match l.execute_in_explorer().unwrap() {
+            Outcome::Ran(s) => assert!(s.starts_with("explorer:") && s.ends_with("notes.txt"), "{s}"),
+            other => panic!("{other:?}"),
+        }
+
+        // Shift+Enter on `dir:..` opens the currently browsed folder in Explorer
+        l.selected = 0;
+        match l.execute_in_explorer().unwrap() {
+            Outcome::Ran(s) => assert!(s.starts_with("explorer:") && s.contains("SubFolder"), "{s}"),
+            other => panic!("{other:?}"),
+        }
+
+        // Enter on `dir:..` steps up to parent folder inside Katana
+        match l.execute_current().unwrap() {
+            Outcome::Listed(_) => {
+                assert!(l.query.contains(&root.file_name().unwrap().to_string_lossy().to_string()), "{}", l.query);
+                assert!(!l.query.contains("SubFolder"), "{}", l.query);
+            }
+            other => panic!("expected parent browse, got {other:?}"),
+        }
+
+        l.on_hide();
+        assert!(l.engine.browse_cache.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Mutex;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
@@ -67,8 +68,32 @@ pub fn should_record(prev_hash: Option<&str>, new_hash: &str) -> bool {
     prev_hash != Some(new_hash)
 }
 
+fn contains_ignore_case(hay: &str, needle: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && hay.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = hay.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.iter().zip(nb).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+#[derive(Default)]
+struct ClipCache {
+    data_version: i64,
+    items: Option<Vec<ClipItem>>,
+}
+
 pub struct ClipStore {
     conn: Connection,
+    cache: Mutex<ClipCache>,
 }
 
 impl ClipStore {
@@ -80,6 +105,10 @@ impl ClipStore {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA cache_size = -256;
+            PRAGMA mmap_size = 0;
+            PRAGMA wal_autocheckpoint = 100;
+            PRAGMA journal_size_limit = 1048576;
             CREATE TABLE IF NOT EXISTS clips (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 kind TEXT NOT NULL,
@@ -96,7 +125,82 @@ impl ClipStore {
         )?;
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN width INTEGER", []);
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN height INTEGER", []);
-        Ok(Self { conn })
+
+        let auto_vacuum: i64 = conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap_or(0);
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap_or(0);
+        if auto_vacuum != 2 || freelist > 512 {
+            let _ = conn.execute_batch(
+                "
+                PRAGMA auto_vacuum = INCREMENTAL;
+                VACUUM;
+                PRAGMA wal_checkpoint(TRUNCATE);
+                PRAGMA shrink_memory;
+                ",
+            );
+        }
+
+        Ok(Self {
+            conn,
+            cache: Mutex::new(ClipCache::default()),
+        })
+    }
+
+    fn data_version(&self) -> i64 {
+        self.conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap_or(0)
+    }
+
+    fn invalidate_cache(&self) {
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        g.items = None;
+    }
+
+    fn with_cached<R>(&self, f: impl FnOnce(&[ClipItem]) -> R) -> Result<R, ClipError> {
+        let ver = self.data_version();
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if g.items.is_none() || g.data_version != ver {
+            let mut stmt = self
+                .conn
+                .prepare(&format!("{CLIP_SELECT} ORDER BY pinned DESC, id DESC"))?;
+            let rows = stmt.query_map([], clip_from_row)?;
+            let mut items: Vec<ClipItem> = rows.collect::<Result<Vec<_>, _>>()?;
+            items.shrink_to_fit();
+            g.items = Some(items);
+            g.data_version = ver;
+        }
+        Ok(f(g.items.as_deref().unwrap_or(&[])))
+    }
+
+    /// Release unused SQLite pages and shrink large cached text payloads when idle.
+    pub fn release_memory(&self) {
+        let _ = self
+            .conn
+            .execute_batch("PRAGMA incremental_vacuum(64); PRAGMA shrink_memory;");
+        let mut g = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(items) = g.items.as_ref() {
+            let text_bytes: usize = items
+                .iter()
+                .filter_map(|c| c.text.as_ref())
+                .map(|s| s.len())
+                .sum();
+            if text_bytes > 256 * 1024 {
+                g.items = None;
+            }
+        }
     }
 
     pub fn last_hash(&self) -> Result<Option<String>, ClipError> {
@@ -121,6 +225,7 @@ impl ClipStore {
             "INSERT INTO clips (kind, hash, text) VALUES ('text', ?1, ?2)",
             params![hash, text],
         )?;
+        self.invalidate_cache();
         Ok(Some(self.conn.last_insert_rowid()))
     }
 
@@ -138,6 +243,7 @@ impl ClipStore {
             "INSERT INTO clips (kind, hash, image, width, height) VALUES ('image', ?1, ?2, ?3, ?4)",
             params![hash, bytes, width, height],
         )?;
+        self.invalidate_cache();
         Ok(Some(self.conn.last_insert_rowid()))
     }
 
@@ -163,16 +269,15 @@ impl ClipStore {
              )",
             params![excess],
         )?;
+        if n > 0 {
+            self.invalidate_cache();
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        }
         Ok(n)
     }
 
     pub fn list(&self, limit: usize) -> Result<Vec<ClipItem>, ClipError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{CLIP_SELECT}
-             ORDER BY pinned DESC, id DESC LIMIT ?1"
-        ))?;
-        let rows = stmt.query_map([limit as i64], clip_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.with_cached(|items| items.iter().take(limit).cloned().collect())
     }
 
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<ClipItem>, ClipError> {
@@ -180,24 +285,34 @@ impl ClipStore {
         if matches!(ql.as_str(), "image" | "img" | "png" | "picture") {
             return self.list_kind("image", limit);
         }
-        let like = format!("%{q}%");
-        let mut stmt = self.conn.prepare(&format!(
-            "{CLIP_SELECT}
-             WHERE text LIKE ?1
-             ORDER BY pinned DESC, id DESC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![like, limit as i64], clip_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let needle_lower = if q.is_ascii() {
+            q.to_ascii_lowercase()
+        } else {
+            q.to_lowercase()
+        };
+        self.with_cached(|items| {
+            items
+                .iter()
+                .filter(|c| {
+                    c.text
+                        .as_deref()
+                        .is_some_and(|t| contains_ignore_case(t, q, &needle_lower))
+                })
+                .take(limit)
+                .cloned()
+                .collect()
+        })
     }
 
     fn list_kind(&self, kind: &str, limit: usize) -> Result<Vec<ClipItem>, ClipError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "{CLIP_SELECT}
-             WHERE kind = ?1
-             ORDER BY pinned DESC, id DESC LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(params![kind, limit as i64], clip_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        self.with_cached(|items| {
+            items
+                .iter()
+                .filter(|c| c.kind == kind)
+                .take(limit)
+                .cloned()
+                .collect()
+        })
     }
 
     pub fn pin(&self, id: i64, pinned: bool) -> Result<(), ClipError> {
@@ -205,6 +320,7 @@ impl ClipStore {
             "UPDATE clips SET pinned = ?1 WHERE id = ?2",
             params![pinned as i64, id],
         )?;
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -220,11 +336,20 @@ impl ClipStore {
         let n = self
             .conn
             .execute("DELETE FROM clips WHERE id = ?1", [id])?;
+        if n > 0 {
+            self.invalidate_cache();
+        }
         Ok(n > 0)
     }
 
     pub fn clear_all(&self) -> Result<usize, ClipError> {
         let n = self.conn.execute("DELETE FROM clips", [])?;
+        if n > 0 {
+            self.invalidate_cache();
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA incremental_vacuum(64); PRAGMA shrink_memory;");
+        }
         Ok(n)
     }
 }
@@ -355,5 +480,92 @@ mod tests {
         let img = s.list(1).unwrap().into_iter().next().unwrap();
         assert_eq!((img.width, img.height), (Some(64), Some(32)));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn cache_invalidates_and_release_memory_is_safe() {
+        let path = tmp();
+        let s = ClipStore::open(&path).unwrap();
+        let a = s.record_text("Alpha Beta").unwrap().unwrap();
+        assert_eq!(s.list(10).unwrap().len(), 1);
+        let b = s.record_text("Gamma Delta").unwrap().unwrap();
+        assert_eq!(s.list(10).unwrap().len(), 2);
+        // Case-insensitive search served from cache
+        assert_eq!(s.search("beta", 10).unwrap()[0].id, a);
+        // Pinning reorders cached list
+        s.pin(a, true).unwrap();
+        assert_eq!(s.list(10).unwrap()[0].id, a);
+        // Image keyword search works from cache without caching BLOBs
+        let img_id = s.record_image(&tiny_png(16, 16)).unwrap().unwrap();
+        assert_eq!(s.search("img", 10).unwrap()[0].id, img_id);
+        // Delete invalidates cache
+        assert!(s.delete(b).unwrap());
+        assert!(s.search("gamma", 10).unwrap().is_empty());
+        // release_memory runs cleanly and preserves queries
+        s.release_memory();
+        assert_eq!(s.list(10).unwrap().len(), 2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn open_vacuums_bloated_freelist_and_enables_incremental_vacuum() {
+        let path = tmp();
+        {
+            // Simulate legacy DB with auto_vacuum=0 and >512 freelist pages (~2.5 MiB)
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "
+                PRAGMA auto_vacuum = NONE;
+                PRAGMA journal_mode = WAL;
+                CREATE TABLE clips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    hash TEXT NOT NULL,
+                    text TEXT,
+                    image BLOB,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    width INTEGER,
+                    height INTEGER
+                );
+                ",
+            )
+            .unwrap();
+            let blob = vec![0xABu8; 3 * 1024 * 1024];
+            conn.execute(
+                "INSERT INTO clips (kind, hash, image) VALUES ('image', 'h1', ?1)",
+                params![blob],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM clips", []).unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap();
+            assert!(freelist > 512, "expected bloated freelist, got {freelist}");
+        }
+        let before_len = std::fs::metadata(&path).unwrap().len();
+        let store = ClipStore::open(&path).unwrap();
+        let auto_vac: i64 = store
+            .conn
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+            .unwrap();
+        let freelist: i64 = store
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vac, 2, "must switch to auto_vacuum=INCREMENTAL");
+        assert!(freelist < 16, "freelist should be reclaimed, got {freelist}");
+        let after_len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            after_len < before_len / 4,
+            "file should shrink dramatically: before={before_len}, after={after_len}"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 }

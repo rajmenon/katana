@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use katana_core::{FuzzyEngine, Hit, HitKind};
@@ -15,6 +16,7 @@ pub fn scan_apps(dirs: &[PathBuf]) -> Vec<AppEntry> {
     }
     out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
     out.dedup_by(|a, b| a.path == b.path);
+    out.shrink_to_fit();
     out
 }
 
@@ -27,22 +29,32 @@ fn scan_dir(dir: &Path, out: &mut Vec<AppEntry>, depth: u8) {
         Err(_) => return,
     };
     for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = ent.path();
-        let name = ent.file_name().to_string_lossy().into_owned();
-        if p.is_dir() {
+        if ft.is_dir() {
             scan_dir(&p, out, depth + 1);
             continue;
         }
-        let ext = p
+        let is_launchable = p
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(ext.as_str(), "lnk" | "exe" | "bat" | "cmd" | "com") {
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("lnk")
+                    || ext.eq_ignore_ascii_case("exe")
+                    || ext.eq_ignore_ascii_case("bat")
+                    || ext.eq_ignore_ascii_case("cmd")
+                    || ext.eq_ignore_ascii_case("com")
+            });
+        if is_launchable {
             let stem = p
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or(name);
+                .unwrap_or_else(|| ent.file_name().to_string_lossy().into_owned());
             out.push(AppEntry { name: stem, path: p });
         }
     }
@@ -72,45 +84,122 @@ pub fn default_app_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn match_tier_score(hay: &str, needle_lower: &[u8]) -> Option<f32> {
+    if needle_lower.is_empty() || hay.is_empty() {
+        return None;
+    }
+    let hb = hay.as_bytes();
+    if needle_lower.len() > hb.len() {
+        return None;
+    }
+    if hb.len() == needle_lower.len()
+        && hb
+            .iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    {
+        return Some(1.00);
+    }
+    if hb[..needle_lower.len()]
+        .iter()
+        .zip(needle_lower)
+        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+    {
+        return Some(0.94);
+    }
+    let mut found_sub = false;
+    for i in 1..=(hb.len() - needle_lower.len()) {
+        if hb[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            let prev = hb[i - 1];
+            let cur = hb[i];
+            let boundary = matches!(prev, b' ' | b'-' | b'_' | b'.' | b'/' | b'\\')
+                || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase());
+            if boundary {
+                return Some(0.88);
+            }
+            found_sub = true;
+        }
+    }
+    if found_sub {
+        Some(0.82)
+    } else {
+        None
+    }
+}
+
 pub fn search_apps(apps: &[AppEntry], query: &str, limit: usize) -> Vec<Hit> {
-    if query.is_empty() {
+    let q = query.trim();
+    if q.is_empty() {
         return Vec::new();
     }
-    let mut eng = FuzzyEngine::new();
-    let pat = FuzzyEngine::prepare(query);
-    let ql = query.trim().to_ascii_lowercase();
-    let bare = strip_launch_ext(&ql);
-    let mut hits = Vec::new();
-    for a in apps {
-        let stem = a
-            .path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut score = eng.score_prepared(&pat, &a.name);
-        if !stem.is_empty() && !stem.eq_ignore_ascii_case(&a.name) {
-            if let Some(s) = eng.score_prepared(&pat, &stem) {
-                score = Some(score.map(|b| b.max(s)).unwrap_or(s));
-            }
-        }
-        let name_l = a.name.to_ascii_lowercase();
-        let stem_l = stem.to_ascii_lowercase();
-        if !ql.is_empty() && (name_l.contains(&ql) || stem_l.contains(&ql) || name_l.contains(bare) || stem_l.contains(bare))
-        {
-            score = Some(score.unwrap_or(0.0).max(0.93));
-        }
-        let Some(score) = score else {
-            continue;
-        };
-        let exact = a.name.eq_ignore_ascii_case(query) || stem.eq_ignore_ascii_case(query);
-        hits.push(Hit::new(
-            format!("app:{}", a.path.display()),
-            a.name.clone(),
-            "Application",
-            if exact { 1.0 } else { score },
-            HitKind::App,
-        ));
+    thread_local! {
+        static APP_FUZZY: RefCell<FuzzyEngine> = RefCell::new(FuzzyEngine::new());
     }
+    let pat = FuzzyEngine::prepare(q);
+    let ql = q.to_ascii_lowercase();
+    let ql_b = ql.as_bytes();
+    let bare_b = strip_launch_ext(&ql).as_bytes();
+    let has_bare = bare_b.len() != ql_b.len();
+    let mut hits = Vec::new();
+    APP_FUZZY.with(|cell| {
+        let mut eng = cell.borrow_mut();
+        for a in apps {
+            let stem = a
+                .path
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            let mut best: Option<f32> = None;
+            fn bump(best: &mut Option<f32>, s: f32) {
+                *best = Some(best.map_or(s, |b| b.max(s)));
+            }
+
+            if let Some(s) = match_tier_score(&a.name, ql_b) {
+                bump(&mut best, s);
+            }
+            if !stem.is_empty() && !stem.eq_ignore_ascii_case(&a.name) {
+                if let Some(s) = match_tier_score(&stem, ql_b) {
+                    bump(&mut best, s);
+                }
+            }
+            if has_bare {
+                if let Some(s) = match_tier_score(&a.name, bare_b) {
+                    bump(&mut best, s);
+                }
+                if !stem.is_empty() && !stem.eq_ignore_ascii_case(&a.name) {
+                    if let Some(s) = match_tier_score(&stem, bare_b) {
+                        bump(&mut best, s);
+                    }
+                }
+            }
+
+            if best.is_none() {
+                if let Some(f) = eng.score_prepared(&pat, &a.name) {
+                    bump(&mut best, (0.45 + 0.30 * f).clamp(0.45, 0.75));
+                }
+                if !stem.is_empty() && !stem.eq_ignore_ascii_case(&a.name) {
+                    if let Some(f) = eng.score_prepared(&pat, &stem) {
+                        bump(&mut best, (0.45 + 0.30 * f).clamp(0.45, 0.75));
+                    }
+                }
+            }
+
+            let Some(score) = best else {
+                continue;
+            };
+            hits.push(Hit::new(
+                format!("app:{}", a.path.display()),
+                a.name.clone(),
+                "Application",
+                score,
+                HitKind::App,
+            ));
+        }
+    });
     katana_core::merge_hits(hits, limit)
 }
 
@@ -164,36 +253,34 @@ fn strip_launch_ext(q: &str) -> &str {
 }
 
 fn skip_program_dir(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    matches!(
-        n.as_str(),
-        "windowsapps"
-            | "winsxs"
-            | "jetbrains"
-            | "windows kits"
-            | "microsoft visual studio"
-            | "reference assemblies"
-            | "dotnet"
-            | "microsoft sdks"
-            | "android"
-            | "nuget"
-            | "msbuild"
-    ) || katana_index::skip_dir(name)
+    const SKIP: &[&str] = &[
+        "windowsapps",
+        "winsxs",
+        "jetbrains",
+        "windows kits",
+        "microsoft visual studio",
+        "reference assemblies",
+        "dotnet",
+        "microsoft sdks",
+        "android",
+        "nuget",
+        "msbuild",
+    ];
+    SKIP.iter().any(|s| name.eq_ignore_ascii_case(s)) || katana_index::skip_dir(name)
 }
 
 fn skip_exe_stem(stem: &str) -> bool {
-    let s = stem.to_ascii_lowercase();
-    s.starts_with("unins")
-        || matches!(
-            s.as_str(),
-            "uninstall"
-                | "setup"
-                | "update"
-                | "updater"
-                | "crashpad_handler"
-                | "crashreporter"
-                | "vc_redist"
-        )
+    const SKIP: &[&str] = &[
+        "uninstall",
+        "setup",
+        "update",
+        "updater",
+        "crashpad_handler",
+        "crashreporter",
+        "vc_redist",
+    ];
+    (stem.len() >= 5 && stem.as_bytes()[..5].eq_ignore_ascii_case(b"unins"))
+        || SKIP.iter().any(|s| stem.eq_ignore_ascii_case(s))
 }
 
 /// Shallow `.exe` scan. A deep walk of Program Files (JetBrains, SDKs) stalls
@@ -256,12 +343,11 @@ fn scan_exe_dir(
             }
             continue;
         }
-        let ext = p
+        let is_exe = p
             .extension()
             .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext != "exe" {
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
             continue;
         }
         let stem = p
@@ -295,6 +381,7 @@ pub fn collect_programs() -> Vec<AppEntry> {
     apps.extend(builtin_programs());
     apps.extend(scan_installed_exes(400));
     dedup_apps(&mut apps);
+    apps.shrink_to_fit();
     apps
 }
 
@@ -400,5 +487,43 @@ mod tests {
             "powershell.exe should launch without a keyword: {apps:?}"
         );
         assert!(apps.iter().any(|a| a.name == "Command Prompt"));
+    }
+
+    #[test]
+    fn search_apps_calibrates_exact_prefix_boundary_substring_fuzzy() {
+        let apps = vec![
+            AppEntry {
+                name: "Code".into(),
+                path: PathBuf::from(r"C:\Apps\code.exe"),
+            },
+            AppEntry {
+                name: "CodeLite".into(),
+                path: PathBuf::from(r"C:\Apps\codelite.exe"),
+            },
+            AppEntry {
+                name: "VS Code".into(),
+                path: PathBuf::from(r"C:\Apps\vscode.exe"),
+            },
+            AppEntry {
+                name: "Encoder".into(),
+                path: PathBuf::from(r"C:\Apps\encoder.exe"),
+            },
+            AppEntry {
+                name: "Cloud Drive".into(),
+                path: PathBuf::from(r"C:\Apps\clouddrive.exe"),
+            },
+        ];
+        let hits = search_apps(&apps, "code", 10);
+        let names: Vec<&str> = hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Code", "CodeLite", "VS Code", "Encoder", "Cloud Drive"],
+            "expected exact > prefix > word-boundary > substring > fuzzy: {hits:?}"
+        );
+        assert_eq!(hits[0].score, 1.00);
+        assert_eq!(hits[1].score, 0.94);
+        assert_eq!(hits[2].score, 0.88);
+        assert_eq!(hits[3].score, 0.82);
+        assert!(hits[4].score >= 0.45 && hits[4].score <= 0.75);
     }
 }

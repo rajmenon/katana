@@ -31,6 +31,21 @@ pub struct Settings {
     /// Global hotkey that opens `/f`. Default Win+Alt+Space.
     #[serde(default = "default_files_hotkey")]
     pub files_hotkey: String,
+    /// Global hotkey that toggles Always-on-Top on the active window. Default Win+Alt+T.
+    #[serde(default = "default_pin_hotkey")]
+    pub pin_hotkey: String,
+    /// Global hotkey that steps active window opacity down. Default Win+Alt+Down.
+    #[serde(default = "default_opacity_down_hotkey")]
+    pub opacity_down_hotkey: String,
+    /// Global hotkey that steps active window opacity up. Default Win+Alt+Up.
+    #[serde(default = "default_opacity_up_hotkey")]
+    pub opacity_up_hotkey: String,
+    /// Opacity step percentage for global hotkeys (5..=25). Default 10.
+    #[serde(default = "default_opacity_step")]
+    pub opacity_step: u8,
+    /// Restore modified window topmost/opacity state when Katana exits. Default true.
+    #[serde(default = "default_true")]
+    pub restore_windows_on_exit: bool,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -89,6 +104,26 @@ fn default_files_hotkey() -> String {
     "win+alt+space".into()
 }
 
+fn default_pin_hotkey() -> String {
+    "win+alt+t".into()
+}
+
+fn default_opacity_down_hotkey() -> String {
+    "win+alt+down".into()
+}
+
+fn default_opacity_up_hotkey() -> String {
+    "win+alt+up".into()
+}
+
+fn default_opacity_step() -> u8 {
+    10
+}
+
+pub fn clamp_opacity_step(n: u8) -> u8 {
+    n.clamp(5, 25)
+}
+
 pub const HK_ALT: u32 = 0x0001;
 pub const HK_CTRL: u32 = 0x0002;
 pub const HK_SHIFT: u32 = 0x0004;
@@ -97,9 +132,19 @@ pub const HK_NOREPEAT: u32 = 0x4000;
 
 /// Parse `win+alt+c` / `alt+space` into (RegisterHotKey modifiers, virtual-key).
 pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let trimmed = s.trim();
+    let (prefix, trailing_plus) = if let Some(p) = trimmed.strip_suffix('+') {
+        if p.trim_end().ends_with('+') || p.is_empty() {
+            (p, true)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
     let mut mods = 0u32;
     let mut key: Option<u32> = None;
-    for part in s.split('+') {
+    for part in prefix.split('+') {
         let p = part.trim().to_ascii_lowercase();
         if p.is_empty() {
             continue;
@@ -111,6 +156,14 @@ pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
             "win" | "super" | "meta" | "windows" => mods |= HK_WIN,
             "space" => key = Some(0x20),
             "printscreen" | "prtsc" | "snapshot" => key = Some(0x2C),
+            "up" => key = Some(0x26),
+            "down" => key = Some(0x28),
+            "left" => key = Some(0x25),
+            "right" => key = Some(0x27),
+            "plus" | "=" | "equal" => key = Some(0xBB),
+            "minus" | "-" => key = Some(0xBD),
+            "[" => key = Some(0xDB),
+            "]" => key = Some(0xDD),
             one if one.len() == 1 => {
                 let c = one.chars().next()?.to_ascii_uppercase();
                 if c.is_ascii_alphanumeric() {
@@ -119,6 +172,12 @@ pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
             }
             _ => return None,
         }
+    }
+    if trailing_plus {
+        if key.is_some() {
+            return None;
+        }
+        key = Some(0xBB);
     }
     let vk = key?;
     Some((mods | HK_NOREPEAT, vk))
@@ -134,6 +193,11 @@ impl Default for Settings {
             hotkey: default_hotkey(),
             clip_hotkey: default_clip_hotkey(),
             files_hotkey: default_files_hotkey(),
+            pin_hotkey: default_pin_hotkey(),
+            opacity_down_hotkey: default_opacity_down_hotkey(),
+            opacity_up_hotkey: default_opacity_up_hotkey(),
+            opacity_step: default_opacity_step(),
+            restore_windows_on_exit: true,
             autostart: false,
             save_shots: true,
             crawl_folders: Vec::new(),
@@ -168,6 +232,7 @@ impl Settings {
         };
         let mut s: Self = toml::from_str(&raw).unwrap_or_default();
         s.clip_history_limit = clamp_clip_history_limit(s.clip_history_limit);
+        s.opacity_step = clamp_opacity_step(s.opacity_step);
         s
     }
 
@@ -400,6 +465,11 @@ mod tests {
             hotkey: "alt+space".into(),
             clip_hotkey: "win+alt+c".into(),
             files_hotkey: "win+alt+space".into(),
+            pin_hotkey: "win+alt+t".into(),
+            opacity_down_hotkey: "win+alt+down".into(),
+            opacity_up_hotkey: "win+alt+up".into(),
+            opacity_step: 15,
+            restore_windows_on_exit: false,
             autostart: true,
             save_shots: true,
             crawl_folders: vec![r"C:\src".into()],
@@ -419,9 +489,37 @@ mod tests {
         assert_eq!(Settings::load(&p).hotkey, "alt+space");
         assert_eq!(Settings::load(&p).clip_hotkey, "win+alt+c");
         assert_eq!(Settings::load(&p).files_hotkey, "win+alt+space");
+        assert_eq!(Settings::load(&p).pin_hotkey, "win+alt+t");
+        assert_eq!(Settings::load(&p).opacity_down_hotkey, "win+alt+down");
+        assert_eq!(Settings::load(&p).opacity_up_hotkey, "win+alt+up");
+        assert_eq!(Settings::load(&p).opacity_step, 10);
+        assert!(Settings::load(&p).restore_windows_on_exit);
         assert!(Settings::default().save_shots);
         assert_eq!(Settings::load(&p).clip_history_limit, 100);
         assert!(Settings::load(&p).last_keyword.is_empty());
+    }
+
+    #[test]
+    fn legacy_config_loads_window_defaults_and_clamps_step() {
+        let dir = tmp("legacy-win");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "hotkey = \"alt+space\"\n").unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.pin_hotkey, "win+alt+t");
+        assert_eq!(s.opacity_down_hotkey, "win+alt+down");
+        assert_eq!(s.opacity_up_hotkey, "win+alt+up");
+        assert_eq!(s.opacity_step, 10);
+        assert!(s.restore_windows_on_exit);
+
+        fs::write(&path, "opacity_step = 1\n").unwrap();
+        assert_eq!(Settings::load(&path).opacity_step, 5);
+        fs::write(&path, "opacity_step = 90\n").unwrap();
+        assert_eq!(Settings::load(&path).opacity_step, 25);
+        assert_eq!(clamp_opacity_step(0), 5);
+        assert_eq!(clamp_opacity_step(12), 12);
+        assert_eq!(clamp_opacity_step(40), 25);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -472,6 +570,35 @@ mod tests {
         assert_eq!(m3 & HK_ALT, HK_ALT);
         assert_eq!(m3 & HK_WIN, 0);
         assert!(parse_hotkey("nope").is_none());
+    }
+
+    #[test]
+    fn parse_hotkey_window_controls() {
+        let (mt, vkt) = parse_hotkey("win+alt+t").unwrap();
+        assert_eq!(vkt, b'T' as u32);
+        assert_eq!(mt & (HK_WIN | HK_ALT | HK_NOREPEAT), HK_WIN | HK_ALT | HK_NOREPEAT);
+
+        let (mu, vku) = parse_hotkey("win+alt+up").unwrap();
+        assert_eq!(vku, 0x26);
+        assert_eq!(mu & (HK_WIN | HK_ALT), HK_WIN | HK_ALT);
+
+        assert_eq!(parse_hotkey("win+alt+down").unwrap().1, 0x28);
+        assert_eq!(parse_hotkey("win+alt+left").unwrap().1, 0x25);
+        assert_eq!(parse_hotkey("win+alt+right").unwrap().1, 0x27);
+        assert_eq!(parse_hotkey("win+alt+plus").unwrap().1, 0xBB);
+        assert_eq!(parse_hotkey("win+alt++").unwrap().1, 0xBB);
+        assert_eq!(
+            parse_hotkey("win+alt++").unwrap().0 & (HK_WIN | HK_ALT),
+            HK_WIN | HK_ALT
+        );
+        assert_eq!(parse_hotkey("win + alt + +").unwrap().1, 0xBB);
+        assert_eq!(parse_hotkey("win+alt+=").unwrap().1, 0xBB);
+        assert_eq!(parse_hotkey("win+alt+equal").unwrap().1, 0xBB);
+        assert_eq!(parse_hotkey("win+alt+minus").unwrap().1, 0xBD);
+        assert_eq!(parse_hotkey("win+alt+-").unwrap().1, 0xBD);
+        assert_eq!(parse_hotkey("win+alt+[").unwrap().1, 0xDB);
+        assert_eq!(parse_hotkey("win+alt+]").unwrap().1, 0xDD);
+        assert!(parse_hotkey("win+alt+").is_none());
     }
 
     #[test]

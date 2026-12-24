@@ -13,6 +13,7 @@ pub enum HitKind {
     Calc = 5,
     Shell = 6,
     Shot = 7,
+    Window = 8,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,12 +107,17 @@ impl FuzzyEngine {
     }
 }
 
-/// nucleo fuzzy score in 0..1 (None = no match).
-pub fn fuzzy_score(query: &str, haystack: &str) -> Option<f32> {
+/// Run `f` with a reusable thread-local `FuzzyEngine` (avoids per-keystroke Matcher slab allocs).
+pub fn with_fuzzy_engine<R>(f: impl FnOnce(&mut FuzzyEngine) -> R) -> R {
     thread_local! {
         static ENG: RefCell<FuzzyEngine> = RefCell::new(FuzzyEngine::new());
     }
-    ENG.with(|e| e.borrow_mut().score(query, haystack))
+    ENG.with(|e| f(&mut e.borrow_mut()))
+}
+
+/// nucleo fuzzy score in 0..1 (None = no match).
+pub fn fuzzy_score(query: &str, haystack: &str) -> Option<f32> {
+    with_fuzzy_engine(|e| e.score(query, haystack))
 }
 
 fn prefix_bonus(query: &str, title: &str) -> f32 {
@@ -135,8 +141,23 @@ fn type_priority(kind: HitKind) -> f32 {
         HitKind::Todo => 0.7,
         HitKind::Clip => 0.55,
         HitKind::File => 0.4,
-        HitKind::Calc | HitKind::Shell | HitKind::Shot => 0.9,
+        HitKind::Calc | HitKind::Shell | HitKind::Shot | HitKind::Window => 0.9,
     }
+}
+
+/// Combine a precomputed nucleo score + prefix + usage + type. Deterministic.
+pub fn score_hit_with_fuzzy(
+    query: &str,
+    title: &str,
+    nucleo: f32,
+    kind: HitKind,
+    frequency: u32,
+    recency: f32,
+) -> f32 {
+    let prefix = prefix_bonus(query, title);
+    let freq = (frequency as f32 / (frequency as f32 + 8.0)).clamp(0.0, 1.0);
+    let rec = recency.clamp(0.0, 1.0);
+    0.45 * nucleo + 0.25 * prefix + 0.15 * freq + 0.10 * rec + 0.05 * type_priority(kind)
 }
 
 /// Combine nucleo + prefix + usage + type. Deterministic.
@@ -148,10 +169,7 @@ pub fn score_hit(
     recency: f32,
 ) -> f32 {
     let nucleo = fuzzy_score(query, title).unwrap_or(0.0);
-    let prefix = prefix_bonus(query, title);
-    let freq = (frequency as f32 / (frequency as f32 + 8.0)).clamp(0.0, 1.0);
-    let rec = recency.clamp(0.0, 1.0);
-    0.45 * nucleo + 0.25 * prefix + 0.15 * freq + 0.10 * rec + 0.05 * type_priority(kind)
+    score_hit_with_fuzzy(query, title, nucleo, kind, frequency, recency)
 }
 
 /// Merge provider hits: keep those that match, sort by score desc then title then id.

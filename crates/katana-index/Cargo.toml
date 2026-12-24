@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 katana-core = { path = "../katana-core" }
 thiserror.workspace = true
-regex = { version = "1", default-features = false, features = ["std", "unicode-case"] }
+regex = { version = "1", default-features = false, features = ["std", "perf-literal", "perf-dfa", "perf-cache", "unicode-case"] }
 
 [target.'cfg(windows)'.dependencies]
 usn-journal-rs = "0.4"

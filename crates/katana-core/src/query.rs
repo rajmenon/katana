@@ -48,6 +48,9 @@ pub enum Route {
     EditKeywords,
     EditTodos,
     KeepAwake,
+    Pin,
+    Opacity { arg: String },
+    Windows { query: String },
     Unified { query: String },
 }
 
@@ -196,6 +199,19 @@ pub fn route(q: &Query, known_keyword: bool) -> Route {
             }
             "awake" | "keepawake" | "ka" => {
                 return Route::KeepAwake;
+            }
+            "pin" | "top" | "aot" => {
+                return Route::Pin;
+            }
+            "alpha" | "opacity" | "op" => {
+                return Route::Opacity {
+                    arg: q.rest.clone(),
+                };
+            }
+            "win" | "windows" | "w" => {
+                return Route::Windows {
+                    query: q.rest.clone(),
+                };
             }
             "keywords" | "kw" | "k" | "editkw" => {
                 if q.rest.eq_ignore_ascii_case("edit") {
@@ -403,6 +419,54 @@ mod tests {
         assert!(matches!(r("/a", false), Route::Launch { .. }));
         assert!(matches!(r("/cmd", false), Route::Launch { .. }));
         assert_eq!(r("/ka", false), Route::KeepAwake);
+        assert_eq!(r("/pin", false), Route::Pin);
+        assert_eq!(r("/top", false), Route::Pin);
+        assert_eq!(r("/aot", false), Route::Pin);
+        assert_eq!(
+            r("/alpha", false),
+            Route::Opacity { arg: String::new() }
+        );
+        assert_eq!(
+            r("/alpha 70", false),
+            Route::Opacity { arg: "70".into() }
+        );
+        assert_eq!(
+            r("/opacity reset", false),
+            Route::Opacity {
+                arg: "reset".into()
+            }
+        );
+        assert_eq!(
+            r("/op -10", false),
+            Route::Opacity { arg: "-10".into() }
+        );
+        assert_eq!(
+            r("/win", false),
+            Route::Windows {
+                query: String::new()
+            }
+        );
+        assert_eq!(
+            r("/win chrome", false),
+            Route::Windows {
+                query: "chrome".into()
+            }
+        );
+        assert_eq!(
+            r("/windows term", false),
+            Route::Windows {
+                query: "term".into()
+            }
+        );
+        assert_eq!(
+            r("/w code", false),
+            Route::Windows {
+                query: "code".into()
+            }
+        );
+        assert!(matches!(r("pin", false), Route::Unified { .. }));
+        assert!(matches!(r("win", false), Route::Unified { .. }));
+        assert!(matches!(r("alpha", false), Route::Unified { .. }));
     }
 
     #[test]

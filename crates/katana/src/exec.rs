@@ -35,6 +35,45 @@ pub fn open_in_shell(path: &std::path::Path) -> Result<(), String> {
     launch(&path.to_string_lossy(), &[], false)
 }
 
+/// Format `/select,"<clean_path>"` for `explorer.exe` (handles spaces, commas, trailing slashes, `\\?\`).
+pub fn explorer_select_arg(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let no_prefix = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let mut clean = no_prefix.replace('/', "\\");
+    while clean.len() > 3 && clean.ends_with('\\') {
+        clean.pop();
+    }
+    format!("/select,\"{clean}\"")
+}
+
+/// Open a folder in Windows Explorer, or reveal/select a file or app in Explorer.
+pub fn open_in_explorer(path: &std::path::Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    #[cfg(windows)]
+    {
+        if path.is_dir() {
+            let raw = path.to_string_lossy();
+            let clean = raw.trim().strip_prefix(r"\\?\").unwrap_or(raw.trim());
+            return shell_open(clean, &[]);
+        }
+        use std::os::windows::process::CommandExt;
+        let arg = explorer_select_arg(path);
+        std::process::Command::new("explorer.exe")
+            .raw_arg(arg)
+            .spawn()
+            .map_err(|e| format!("explorer failed: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("open_in_explorer is Windows-only".into())
+    }
+}
+
 fn open_url(url: &str) -> Result<(), String> {
     if !katana_core::is_safe_http_url(url) {
         return Err("refusing to open that url".into());
@@ -169,6 +208,27 @@ mod tests {
     #[test]
     fn open_in_shell_rejects_empty() {
         assert!(open_in_shell(std::path::Path::new("")).is_err());
+        assert!(open_in_explorer(std::path::Path::new("")).is_err());
+    }
+
+    #[test]
+    fn explorer_select_arg_quotes_spaces_and_strips_trailing_slash() {
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new(r"C:\Program Files\My App\app.exe")),
+            r#"/select,"C:\Program Files\My App\app.exe""#
+        );
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new(r"C:\Users\rajiv\My Docs, 2026\")),
+            r#"/select,"C:\Users\rajiv\My Docs, 2026""#
+        );
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new(r"\\?\C:\docs\a.pdf")),
+            r#"/select,"C:\docs\a.pdf""#
+        );
+        assert_eq!(
+            explorer_select_arg(std::path::Path::new(r"C:\")),
+            r#"/select,"C:\""#
+        );
     }
 
     #[test]

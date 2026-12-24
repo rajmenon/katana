@@ -37,9 +37,7 @@ mod win {
     use crate::launcher::{Launcher, Outcome};
     use katana_core::ShotMode;
     use katana_shot::{dib_from_bgra, png_from_bgra};
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
-    use std::sync::Mutex;
 
     use windows::core::w;
     use windows::Win32::Foundation::{
@@ -47,13 +45,13 @@ mod win {
         POINT, RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-        EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkMode,
-        DrawTextW, IntersectClipRect, RestoreDC, SaveDC, SetDIBitsToDevice, SetTextColor,
-        SetWindowRgn, TextOutW, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
-        DT_VCENTER,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PS_SOLID, TRANSPARENT,
-        PAINTSTRUCT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+        FillRect, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC, SaveDC,
+        SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, SetWindowRgn, TextOutW,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+        PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -67,7 +65,8 @@ mod win {
         SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
         CS_VREDRAW,
         HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_STRING, MSG, PM_REMOVE, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+        SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND,
         KillTimer, SetTimer, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
         WM_PAINT, WM_TIMER, WNDCLASSW,
@@ -81,6 +80,9 @@ mod win {
     const HOT_SHOT_LAST: i32 = 5;
     const HOT_CLIP: i32 = 6;
     const HOT_FILES: i32 = 7;
+    const HOT_PIN: i32 = 8;
+    const HOT_ALPHA_DOWN: i32 = 9;
+    const HOT_ALPHA_UP: i32 = 10;
     const TRAY_CB: u32 = 0x8001;
     const WM_WAKE: u32 = 0x8002;
     const MENU_SHOW: usize = 1001;
@@ -90,6 +92,8 @@ mod win {
     const MENU_SET: usize = 1005;
     const MENU_SHOTS: usize = 1006;
     const MENU_AWAKE: usize = 1007;
+    const MENU_WIN: usize = 1008;
+    const MENU_WIN_RESET: usize = 1009;
     const VK_ESCAPE: u16 = 0x1B;
     const VK_RETURN: u16 = 0x0D;
     const VK_BACK: u16 = 0x08;
@@ -105,9 +109,13 @@ mod win {
     const SCROLLBAR_W: i32 = 12;
     const VK_MENU: u16 = 0x12;
     const VK_V: u16 = 0x56;
+    const VK_T: u16 = 0x54;
+    const VK_0: u16 = 0x30;
+    const VK_NUMPAD0: u16 = 0x60;
     const VK_INSERT: u16 = 0x2D;
     const VK_TAB: u16 = 0x09;
     const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSCHAR: u32 = 0x0106;
 
     const PALETTE_W: i32 = 640;
     const FILE_W: i32 = 780;
@@ -125,6 +133,9 @@ mod win {
     const ACCENT: u32 = 0x0024_A5F5; // RGB #F5A524 amber
     const BORDER: u32 = 0x002E_2A24;
     const FAIL: u32 = 0x0028_28F0; // BGR red flash
+    const PIN_TINT: u32 = 0x001A_2634; // subtle warm amber tint for unselected pinned windows
+    const DIR_COLOR: u32 = 0x0038_B8E8;
+    const FILE_COLOR: u32 = 0x00D0_D0D4;
     const TIMER_FAIL: usize = 1;
 
     static VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -132,15 +143,183 @@ mod win {
     static LAST_W: AtomicI32 = AtomicI32::new(0);
     static LAST_TARGET: AtomicIsize = AtomicIsize::new(0);
     static LAST_FOCUS: AtomicIsize = AtomicIsize::new(0);
+    static OPACITY_STEP: AtomicI32 =
+        AtomicI32::new(crate::window_ops::DEFAULT_OPACITY_STEP as i32);
+    static RESTORE_WINDOWS_ON_EXIT: AtomicBool = AtomicBool::new(true);
+
+    pub(super) fn last_target_hwnd() -> isize {
+        LAST_TARGET.load(Ordering::SeqCst)
+    }
     static ANCHOR_X: AtomicI32 = AtomicI32::new(0);
     static ANCHOR_Y: AtomicI32 = AtomicI32::new(0);
     static PROMPT_SCROLL: AtomicI32 = AtomicI32::new(0);
-    static FONT: AtomicIsize = AtomicIsize::new(0);
-    static FONT_SM: AtomicIsize = AtomicIsize::new(0);
-    static SHELL_ICONS: Mutex<Option<HashMap<String, isize>>> = Mutex::new(None);
+    static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+    static WND_ICON: AtomicIsize = AtomicIsize::new(0);
     static SINGLETON: AtomicIsize = AtomicIsize::new(0);
     static LAST_CLIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static FAIL_FLASH: AtomicI32 = AtomicI32::new(0);
+
+    #[derive(Clone, Copy)]
+    struct PaintTools {
+        br_bg: HBRUSH,
+        br_row_sel: HBRUSH,
+        br_accent: HBRUSH,
+        br_border: HBRUSH,
+        br_fail: HBRUSH,
+        br_pin_tint: HBRUSH,
+        br_text: HBRUSH,
+        br_muted: HBRUSH,
+        br_dir: HBRUSH,
+        br_file: HBRUSH,
+        pen_border: HPEN,
+        font: HFONT,
+        small: HFONT,
+    }
+
+    struct GdiCache {
+        tools: PaintTools,
+        back_dc: HDC,
+        back_bmp: HBITMAP,
+        back_old: HGDIOBJ,
+        back_w: i32,
+        back_h: i32,
+    }
+
+    impl GdiCache {
+        unsafe fn new() -> Self {
+            Self {
+                tools: PaintTools {
+                    br_bg: CreateSolidBrush(COLORREF(BG)),
+                    br_row_sel: CreateSolidBrush(COLORREF(ROW_SEL)),
+                    br_accent: CreateSolidBrush(COLORREF(ACCENT)),
+                    br_border: CreateSolidBrush(COLORREF(BORDER)),
+                    br_fail: CreateSolidBrush(COLORREF(FAIL)),
+                    br_pin_tint: CreateSolidBrush(COLORREF(PIN_TINT)),
+                    br_text: CreateSolidBrush(COLORREF(TEXT)),
+                    br_muted: CreateSolidBrush(COLORREF(MUTED)),
+                    br_dir: CreateSolidBrush(COLORREF(DIR_COLOR)),
+                    br_file: CreateSolidBrush(COLORREF(FILE_COLOR)),
+                    pen_border: CreatePen(PS_SOLID, 1, COLORREF(BORDER)),
+                    font: CreateFontW(
+                        -16, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
+                    ),
+                    small: CreateFontW(
+                        -12, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
+                    ),
+                },
+                back_dc: HDC::default(),
+                back_bmp: HBITMAP::default(),
+                back_old: HGDIOBJ::default(),
+                back_w: 0,
+                back_h: 0,
+            }
+        }
+
+        unsafe fn ensure_backbuffer(&mut self, screen_hdc: HDC, w: i32, h: i32) -> Option<HDC> {
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            if !self.back_dc.0.is_null() && self.back_w == w && self.back_h == h {
+                return Some(self.back_dc);
+            }
+            self.release_backbuffer();
+            let dc = CreateCompatibleDC(screen_hdc);
+            if dc.0.is_null() {
+                return None;
+            }
+            let bmp = CreateCompatibleBitmap(screen_hdc, w, h);
+            if bmp.0.is_null() {
+                let _ = DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp);
+            self.back_dc = dc;
+            self.back_bmp = bmp;
+            self.back_old = old;
+            self.back_w = w;
+            self.back_h = h;
+            Some(dc)
+        }
+
+        unsafe fn release_backbuffer(&mut self) {
+            if !self.back_dc.0.is_null() {
+                if !self.back_old.0.is_null() {
+                    SelectObject(self.back_dc, self.back_old);
+                }
+                if !self.back_bmp.0.is_null() {
+                    let _ = DeleteObject(self.back_bmp);
+                }
+                let _ = DeleteDC(self.back_dc);
+                self.back_dc = HDC::default();
+                self.back_bmp = HBITMAP::default();
+                self.back_old = HGDIOBJ::default();
+                self.back_w = 0;
+                self.back_h = 0;
+            }
+        }
+
+        unsafe fn destroy(mut self) {
+            self.release_backbuffer();
+            let t = self.tools;
+            let _ = DeleteObject(t.br_bg);
+            let _ = DeleteObject(t.br_row_sel);
+            let _ = DeleteObject(t.br_accent);
+            let _ = DeleteObject(t.br_border);
+            let _ = DeleteObject(t.br_fail);
+            let _ = DeleteObject(t.br_pin_tint);
+            let _ = DeleteObject(t.br_text);
+            let _ = DeleteObject(t.br_muted);
+            let _ = DeleteObject(t.br_dir);
+            let _ = DeleteObject(t.br_file);
+            let _ = DeleteObject(t.pen_border);
+            let _ = DeleteObject(t.font);
+            let _ = DeleteObject(t.small);
+        }
+    }
+
+    thread_local! {
+        static GDI: std::cell::RefCell<Option<GdiCache>> = const { std::cell::RefCell::new(None) };
+    }
+
+    unsafe fn paint_tools() -> PaintTools {
+        GDI.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cache = slot.get_or_insert_with(|| GdiCache::new());
+            cache.tools
+        })
+    }
+
+    unsafe fn acquire_backbuffer(screen_hdc: HDC, w: i32, h: i32) -> (PaintTools, Option<HDC>) {
+        GDI.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cache = slot.get_or_insert_with(|| GdiCache::new());
+            let dc = cache.ensure_backbuffer(screen_hdc, w, h);
+            (cache.tools, dc)
+        })
+    }
+
+    unsafe fn release_backbuffer() {
+        GDI.with(|cell| {
+            if let Some(cache) = cell.borrow_mut().as_mut() {
+                cache.release_backbuffer();
+            }
+        });
+    }
+
+    unsafe fn destroy_gdi_cache() {
+        GDI.with(|cell| {
+            if let Some(cache) = cell.borrow_mut().take() {
+                cache.destroy();
+            }
+        });
+    }
+
+    fn trim_working_set() {
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wndproc_inner(hwnd, msg, w, l)))
@@ -249,6 +428,65 @@ mod win {
                     relayout(hwnd);
                     return LRESULT(0);
                 }
+                if alt_down() && !ctrl_down() {
+                    let win_sel = STATE.lock().ok().and_then(|g| {
+                        g.as_ref().and_then(|ln| {
+                            if crate::search::is_win_blade(&ln.query) && !ln.composing() {
+                                ln.selected_window_hwnd().map(|h| (h, ln.selected))
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some((target_hwnd, sel_idx)) = win_sel {
+                        let step = OPACITY_STEP.load(Ordering::Relaxed) as i16;
+                        let handled = match vk {
+                            VK_T => {
+                                if let Err(e) = crate::window_ops::toggle_topmost(target_hwnd) {
+                                    tray_info(hwnd, "Katana", &e.user_message());
+                                }
+                                true
+                            }
+                            VK_LEFT => {
+                                if let Err(e) = crate::window_ops::step_opacity(target_hwnd, -step) {
+                                    tray_info(hwnd, "Katana", &e.user_message());
+                                }
+                                true
+                            }
+                            VK_RIGHT => {
+                                if let Err(e) = crate::window_ops::step_opacity(target_hwnd, step) {
+                                    tray_info(hwnd, "Katana", &e.user_message());
+                                }
+                                true
+                            }
+                            VK_0 | VK_NUMPAD0 => {
+                                if let Err(e) = crate::window_ops::reset_window(target_hwnd) {
+                                    tray_info(hwnd, "Katana", &e.user_message());
+                                }
+                                true
+                            }
+                            _ => false,
+                        };
+                        if handled {
+                            if let Ok(mut g) = STATE.lock() {
+                                if let Some(ln) = g.as_mut() {
+                                    ln.refresh_windows_keeping(target_hwnd, sel_idx);
+                                }
+                            }
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            relayout(hwnd);
+                            return LRESULT(0);
+                        }
+                    }
+                }
                 if msg == WM_SYSKEYDOWN {
                     return DefWindowProcW(hwnd, msg, w, l);
                 }
@@ -279,6 +517,7 @@ mod win {
                         }
                     }
                     VK_RETURN => {
+                        let is_shift = shift_down();
                         let handled = if let Ok(mut g) = STATE.lock() {
                             if let Some(ln) = g.as_mut() {
                                 if ln.composing() {
@@ -286,7 +525,7 @@ mod win {
                                         tray_info(hwnd, "Katana", &e);
                                     }
                                     true
-                                } else if crate::search::todo_list_mode(&ln.query) {
+                                } else if !is_shift && crate::search::todo_list_mode(&ln.query) {
                                     ln.begin_todo_edit();
                                     true
                                 } else {
@@ -300,6 +539,10 @@ mod win {
                         };
                         if handled {
                             relayout(hwnd);
+                        } else if is_shift {
+                            if let Err(e) = execute_explorer_and_maybe_hide(hwnd) {
+                                tray_info(hwnd, "Katana", &e);
+                            }
                         } else if let Err(e) = execute_and_maybe_hide(hwnd) {
                             tray_info(hwnd, "Katana", &e);
                         }
@@ -313,78 +556,151 @@ mod win {
                         relayout(hwnd);
                     }
                     VK_LEFT => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.move_caret(-1);
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    let prev = ln.caret;
+                                    ln.move_caret(-1);
+                                    ln.caret != prev
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_RIGHT => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.move_caret(1);
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    let prev = ln.caret;
+                                    ln.move_caret(1);
+                                    ln.caret != prev
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_HOME => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.caret_home();
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    let prev = ln.caret;
+                                    ln.caret_home();
+                                    ln.caret != prev
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_END => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.caret_end();
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    let prev = ln.caret;
+                                    ln.caret_end();
+                                    ln.caret != prev
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_PRIOR => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                if crate::search::list_scroll_mode(&ln.query) && !ln.composing() {
-                                    ln.page_files(false);
-                                }
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    if crate::search::list_scroll_mode(&ln.query) && !ln.composing()
+                                    {
+                                        let prev = (ln.selected, ln.file_scroll);
+                                        ln.page_files(false);
+                                        (ln.selected, ln.file_scroll) != prev
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_NEXT => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                if crate::search::list_scroll_mode(&ln.query) && !ln.composing() {
-                                    ln.page_files(true);
-                                }
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    if crate::search::list_scroll_mode(&ln.query) && !ln.composing()
+                                    {
+                                        let prev = (ln.selected, ln.file_scroll);
+                                        ln.page_files(true);
+                                        (ln.selected, ln.file_scroll) != prev
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_DOWN => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                if !ln.hits.is_empty() && !ln.composing() {
-                                    ln.selected = (ln.selected + 1).min(ln.hits.len() - 1);
-                                    ln.ensure_file_scroll();
-                                }
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    if !ln.hits.is_empty() && !ln.composing() {
+                                        let next = (ln.selected + 1).min(ln.hits.len() - 1);
+                                        if next != ln.selected {
+                                            ln.selected = next;
+                                            ln.ensure_file_scroll();
+                                            return true;
+                                        }
+                                    }
+                                    false
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_UP => {
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                if !ln.composing() {
-                                    ln.selected = ln.selected.saturating_sub(1);
-                                    ln.ensure_file_scroll();
-                                }
-                            }
+                        let changed = STATE
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|ln| {
+                                    if !ln.composing() && ln.selected > 0 {
+                                        ln.selected -= 1;
+                                        ln.ensure_file_scroll();
+                                        return true;
+                                    }
+                                    false
+                                })
+                            })
+                            .unwrap_or(false);
+                        if changed {
+                            relayout(hwnd);
                         }
-                        relayout(hwnd);
                     }
                     VK_DELETE => {
                         let is_clip = STATE
@@ -498,6 +814,10 @@ mod win {
                 }
                 LRESULT(0)
             }
+            m if m == WM_SYSCHAR => {
+                // Suppress Windows menu beep for Alt+key blade shortcuts (Alt+V, Alt+T, Alt+0).
+                LRESULT(0)
+            }
             WM_HOTKEY => {
                 match w.0 as i32 {
                     HOT_PALETTE => toggle(hwnd),
@@ -507,6 +827,15 @@ mod win {
                     HOT_SHOT_WIN => run_shot(hwnd, ShotMode::Window),
                     HOT_SHOT_SCREEN => run_shot(hwnd, ShotMode::Screen),
                     HOT_SHOT_LAST => run_shot(hwnd, ShotMode::Last),
+                    HOT_PIN => run_hotkey_pin(hwnd),
+                    HOT_ALPHA_DOWN => {
+                        let step = OPACITY_STEP.load(Ordering::Relaxed) as i16;
+                        run_hotkey_opacity(hwnd, -step);
+                    }
+                    HOT_ALPHA_UP => {
+                        let step = OPACITY_STEP.load(Ordering::Relaxed) as i16;
+                        run_hotkey_opacity(hwnd, step);
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -528,6 +857,15 @@ mod win {
                     MENU_SET => crate::editors::open_studio("settings"),
                     MENU_SHOTS => open_shot_folder(),
                     MENU_AWAKE => toggle_awake_ui(hwnd),
+                    MENU_WIN => show_blade(hwnd, "/win"),
+                    MENU_WIN_RESET => {
+                        let n = crate::window_ops::reset_all();
+                        tray_info(
+                            hwnd,
+                            "Windows restored",
+                            &format!("Reset {n} window{}", if n == 1 { "" } else { "s" }),
+                        );
+                    }
                     MENU_QUIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -536,19 +874,35 @@ mod win {
                 LRESULT(0)
             }
             m if m == WM_CLIPBOARDUPDATE => {
-                ingest_clipboard();
+                ingest_clipboard(12);
                 LRESULT(0)
             }
             WM_DESTROY => {
                 remove_tray(hwnd);
-                let _ = UnregisterHotKey(hwnd, HOT_PALETTE);
-                let _ = UnregisterHotKey(hwnd, HOT_CLIP);
-                let _ = UnregisterHotKey(hwnd, HOT_FILES);
+                for id in [
+                    HOT_PALETTE,
+                    HOT_SHOT_REGION,
+                    HOT_SHOT_WIN,
+                    HOT_SHOT_SCREEN,
+                    HOT_SHOT_LAST,
+                    HOT_CLIP,
+                    HOT_FILES,
+                    HOT_PIN,
+                    HOT_ALPHA_DOWN,
+                    HOT_ALPHA_UP,
+                ] {
+                    let _ = UnregisterHotKey(hwnd, id);
+                }
                 let h = SINGLETON.swap(0, Ordering::SeqCst);
                 if h != 0 {
                     let _ = CloseHandle(HANDLE(h as *mut _));
                 }
                 crate::keepawake::set(false);
+                if RESTORE_WINDOWS_ON_EXIT.load(Ordering::SeqCst) {
+                    let _ = crate::window_ops::reset_all();
+                }
+                destroy_gdi_cache();
+                destroy_cached_icons();
                 let _ = KillTimer(hwnd, TIMER_FAIL);
                 PostQuitMessage(0);
                 LRESULT(0)
@@ -638,20 +992,22 @@ mod win {
         (x, y)
     }
 
+    unsafe fn apply_dwm_round_once(hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
+        };
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+
     unsafe fn apply_round(hwnd: HWND, width: i32, h: i32) {
         let rgn = CreateRoundRectRgn(0, 0, width + 1, h + 1, RADIUS * 2, RADIUS * 2);
         let _ = SetWindowRgn(hwnd, rgn, true);
-        // Win11 rounded corners when DWM is present
-        type DwmSet = unsafe extern "system" fn(HWND, u32, *const core::ffi::c_void, u32) -> i32;
-        if let Ok(lib) = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("dwmapi.dll")) {
-            use windows::Win32::System::LibraryLoader::GetProcAddress;
-            use windows::core::s;
-            if let Some(f) = GetProcAddress(lib, s!("DwmSetWindowAttribute")) {
-                let f: DwmSet = std::mem::transmute(f);
-                let pref: u32 = 2; // DWMWCP_ROUND
-                let _ = f(hwnd, 33, &pref as *const u32 as *const _, 4);
-            }
-        }
     }
 
     fn relayout(hwnd: HWND) {
@@ -707,7 +1063,7 @@ mod win {
         }
     }
 
-    fn ingest_clipboard() {
+    fn ingest_clipboard(retries: usize) {
         unsafe {
             use windows::Win32::System::DataExchange::{
                 CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -723,12 +1079,15 @@ mod win {
                 return;
             }
             let mut opened = false;
-            for _ in 0..12 {
+            let attempts = retries.max(1);
+            for i in 0..attempts {
                 if OpenClipboard(HWND(std::ptr::null_mut())).is_ok() {
                     opened = true;
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                if i + 1 < attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
             }
             if !opened {
                 return;
@@ -933,6 +1292,48 @@ mod win {
         }
     }
 
+    fn run_hotkey_pin(hwnd: HWND) {
+        let Some(target) = crate::window_ops::foreground_target() else {
+            tray_info(hwnd, "Katana", "No modifiable active window");
+            return;
+        };
+        match crate::window_ops::toggle_topmost(target) {
+            Ok(res) => tray_info(
+                hwnd,
+                if res.is_topmost {
+                    "Pinned on top"
+                } else {
+                    "Unpinned"
+                },
+                &res.title,
+            ),
+            Err(e) => tray_info(hwnd, "Katana", &e.user_message()),
+        }
+    }
+
+    fn run_hotkey_opacity(hwnd: HWND, delta: i16) {
+        let Some(target) = crate::window_ops::foreground_target() else {
+            tray_info(hwnd, "Katana", "No modifiable active window");
+            return;
+        };
+        match crate::window_ops::step_opacity(target, delta) {
+            Ok(res) => tray_info(hwnd, &format!("Opacity {}%", res.opacity_pct), &res.title),
+            Err(e) => tray_info(hwnd, "Katana", &e.user_message()),
+        }
+    }
+
+    fn execute_explorer_and_maybe_hide(hwnd: HWND) -> Result<(), String> {
+        let out = {
+            let mut g = STATE.lock().map_err(|e| e.to_string())?;
+            let ln = g.as_mut().ok_or("no launcher")?;
+            ln.execute_in_explorer()?
+        };
+        if matches!(out, Outcome::Ran(_)) {
+            hide(hwnd);
+        }
+        Ok(())
+    }
+
     fn execute_and_maybe_hide(hwnd: HWND) -> Result<(), String> {
         let out = {
             let mut g = STATE.lock().map_err(|e| e.to_string())?;
@@ -952,6 +1353,17 @@ mod win {
                 if let Err(e) = crate::capture::paste_into_hwnd(target, focus) {
                     tray_info(hwnd, "Katana", &e);
                 }
+            }
+            Outcome::FocusWindow(target) => {
+                let res = crate::window_ops::focus_window(target);
+                hide(hwnd);
+                if let Err(e) = res {
+                    tray_info(hwnd, "Katana", &e.user_message());
+                }
+            }
+            Outcome::Toast { title, text } => {
+                hide(hwnd);
+                tray_info(hwnd, &title, &text);
             }
             Outcome::Ran(_) | Outcome::Todo(_) | Outcome::Shot { .. } | Outcome::Copied(_) => {
                 hide(hwnd);
@@ -1025,22 +1437,21 @@ mod win {
     }
 
     unsafe fn draw_todo_bar(
-        hdc: windows::Win32::Graphics::Gdi::HDC,
+        hdc: HDC,
+        tools: PaintTools,
         x: i32,
         y: i32,
         w: i32,
         h: i32,
         pct: i32,
     ) {
-        let track = CreateSolidBrush(COLORREF(0x002E_2A24));
-        let fill = CreateSolidBrush(COLORREF(ACCENT));
         let track_rc = RECT {
             left: x,
             top: y,
             right: x + w,
             bottom: y + h,
         };
-        FillRect(hdc, &track_rc, track);
+        FillRect(hdc, &track_rc, tools.br_border);
         let fw = ((w - 2) * pct / 100).max(if pct > 0 { 2 } else { 0 });
         if fw > 0 {
             let fill_rc = RECT {
@@ -1049,89 +1460,101 @@ mod win {
                 right: x + 1 + fw,
                 bottom: y + h - 1,
             };
-            FillRect(hdc, &fill_rc, fill);
+            FillRect(hdc, &fill_rc, tools.br_accent);
         }
-        let _ = DeleteObject(fill);
-        let _ = DeleteObject(track);
+    }
+
+    enum RowIconHint {
+        Path(String, bool),
+        Stock(crate::icons::StockKind),
+        None,
     }
 
     unsafe fn draw_item_icon(
-        hdc: windows::Win32::Graphics::Gdi::HDC,
+        hdc: HDC,
+        tools: PaintTools,
         x: i32,
         y: i32,
+        row_h: i32,
         h: &katana_core::Hit,
+        hint: &RowIconHint,
     ) {
-        if h.kind == katana_core::HitKind::File {
-            if let Some(icon) = shell_icon(&h.subtitle, h.is_dir) {
-                use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
-                let _ = DrawIconEx(hdc, x, y, icon, 16, 16, 0, None, DI_NORMAL);
-                return;
-            }
-        }
-        let color = if h.is_dir || h.kind == katana_core::HitKind::File && h.is_dir {
-            COLORREF(0x0038_B8E8)
-        } else if h.kind == katana_core::HitKind::File {
-            COLORREF(0x00D0_D0D4)
-        } else {
-            COLORREF(ACCENT)
+        use crate::icons::{icon_for_path, icon_for_stock, StockKind};
+        use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
+
+        let icon = match hint {
+            RowIconHint::Path(p, is_dir) => icon_for_path(p, *is_dir)
+                .or_else(|| icon_for_stock(if *is_dir { StockKind::Folder } else { StockKind::App })),
+            RowIconHint::Stock(kind) => icon_for_stock(*kind),
+            RowIconHint::None => match h.kind {
+                katana_core::HitKind::File => {
+                    if h.id == "dir:.." {
+                        icon_for_stock(StockKind::Folder)
+                    } else if let Some(p) = crate::search::launch_path(h) {
+                        icon_for_path(&p, h.is_dir).or_else(|| {
+                            icon_for_stock(if h.is_dir {
+                                StockKind::Folder
+                            } else {
+                                StockKind::File
+                            })
+                        })
+                    } else {
+                        icon_for_stock(if h.is_dir {
+                            StockKind::Folder
+                        } else {
+                            StockKind::File
+                        })
+                    }
+                }
+                katana_core::HitKind::App => {
+                    if let Some(p) = crate::search::launch_path(h) {
+                        icon_for_path(&p, false).or_else(|| icon_for_stock(StockKind::App))
+                    } else {
+                        icon_for_stock(StockKind::App)
+                    }
+                }
+                katana_core::HitKind::Window if !h.id.starts_with("cmd:") => {
+                    icon_for_stock(StockKind::App)
+                }
+                katana_core::HitKind::Keyword
+                    if h.id.starts_with("bm:") || h.id.starts_with("url:") =>
+                {
+                    icon_for_stock(StockKind::Web)
+                }
+                katana_core::HitKind::Shell => icon_for_stock(if h.subtitle.contains("elevated") {
+                    StockKind::Shield
+                } else {
+                    StockKind::App
+                }),
+                _ => None,
+            },
         };
-        let br = CreateSolidBrush(color);
+        if let Some(hicon) = icon {
+            let icon_y = y + (row_h - 16) / 2;
+            let _ = DrawIconEx(hdc, x, icon_y, hicon, 16, 16, 0, None, DI_NORMAL);
+            return;
+        }
+        let br = if h.is_dir || h.kind == katana_core::HitKind::File && h.is_dir {
+            tools.br_dir
+        } else if h.kind == katana_core::HitKind::File {
+            tools.br_file
+        } else if h.kind == katana_core::HitKind::Window && !h.id.starts_with("cmd:") {
+            if crate::search::is_pinned_window_hit(h) {
+                tools.br_accent
+            } else {
+                tools.br_muted
+            }
+        } else {
+            tools.br_accent
+        };
+        let iy = y + (row_h - 12) / 2;
         let r = RECT {
             left: x,
-            top: y,
+            top: iy,
             right: x + 14,
-            bottom: y + 12,
+            bottom: iy + 12,
         };
         FillRect(hdc, &r, br);
-        let _ = DeleteObject(br);
-    }
-
-    fn shell_icon(path: &str, is_dir: bool) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-        use windows::Win32::UI::Shell::{
-            SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
-        };
-        let key = if is_dir {
-            "dir".to_string()
-        } else {
-            std::path::Path::new(path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase()
-        };
-        if let Ok(g) = SHELL_ICONS.lock() {
-            if let Some(map) = g.as_ref() {
-                if let Some(&h) = map.get(&key) {
-                    return Some(windows::Win32::UI::WindowsAndMessaging::HICON(h as *mut _));
-                }
-            }
-        }
-        let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        let mut info = SHFILEINFOW::default();
-        let attr = if is_dir {
-            FILE_ATTRIBUTE_DIRECTORY.0
-        } else {
-            FILE_ATTRIBUTE_NORMAL.0
-        };
-        let flags = SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
-        let n = unsafe {
-            SHGetFileInfoW(
-                windows::core::PCWSTR(w.as_ptr()),
-                windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(attr),
-                Some(&mut info),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                flags,
-            )
-        };
-        if n == 0 || info.hIcon.is_invalid() {
-            return None;
-        }
-        if let Ok(mut g) = SHELL_ICONS.lock() {
-            g.get_or_insert_with(HashMap::new)
-                .insert(key, info.hIcon.0 as isize);
-        }
-        Some(info.hIcon)
     }
 
     unsafe fn text_px(hdc: windows::Win32::Graphics::Gdi::HDC, s: &str) -> i32 {
@@ -1149,28 +1572,33 @@ mod win {
         (r.right - r.left).max(0)
     }
 
-    unsafe fn caret_index_at_x(hdc: windows::Win32::Graphics::Gdi::HDC, prompt: &str, x: i32) -> usize {
+    unsafe fn caret_index_at_x(hdc: HDC, prompt: &str, x: i32) -> usize {
         let scroll = PROMPT_SCROLL.load(Ordering::Relaxed);
         let rel = (x - 20 + scroll).max(0);
-        let chars: Vec<char> = prompt.chars().collect();
-        let mut best = 0usize;
-        for i in 0..=chars.len() {
-            let prefix: String = chars[..i].iter().collect();
-            if text_px(hdc, &prefix) <= rel {
-                best = i;
+        let offsets: Vec<usize> = prompt
+            .char_indices()
+            .map(|(b, _)| b)
+            .chain(std::iter::once(prompt.len()))
+            .collect();
+        let mut lo = 0usize;
+        let mut hi = offsets.len().saturating_sub(1);
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2;
+            if text_px(hdc, &prompt[..offsets[mid]]) <= rel {
+                lo = mid;
             } else {
-                break;
+                hi = mid - 1;
             }
         }
-        best
+        lo
     }
 
     fn set_caret_from_click(hwnd: HWND, x: i32) {
         unsafe {
             use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
             let hdc = GetDC(hwnd);
-            let (font, _) = overlay_fonts();
-            let old = SelectObject(hdc, font);
+            let tools = paint_tools();
+            let old = SelectObject(hdc, tools.font);
             let prompt = STATE
                 .lock()
                 .ok()
@@ -1187,41 +1615,29 @@ mod win {
         }
     }
 
-    unsafe fn overlay_fonts() -> (
-        windows::Win32::Graphics::Gdi::HFONT,
-        windows::Win32::Graphics::Gdi::HFONT,
-    ) {
-        use windows::Win32::Graphics::Gdi::HFONT;
-        let a = FONT.load(Ordering::Relaxed);
-        let b = FONT_SM.load(Ordering::Relaxed);
-        if a != 0 && b != 0 {
-            return (HFONT(a as *mut _), HFONT(b as *mut _));
-        }
-        let font = CreateFontW(
-            -16, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
-        );
-        let small = CreateFontW(
-            -12, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"),
-        );
-        FONT.store(font.0 as isize, Ordering::Relaxed);
-        FONT_SM.store(small.0 as isize, Ordering::Relaxed);
-        (font, small)
-    }
-
     unsafe fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
+        let screen_hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+        let w = rc.right - rc.left;
+        let h_px = rc.bottom - rc.top;
+        if w <= 0 || h_px <= 0 {
+            let _ = EndPaint(hwnd, &ps);
+            return;
+        }
+        let (tools, back_opt) = acquire_backbuffer(screen_hdc, w, h_px);
+        let hdc = back_opt.unwrap_or(screen_hdc);
 
         let fail = FAIL_FLASH.load(Ordering::SeqCst);
-        let bg_color = if fail > 0 && fail % 2 == 1 { FAIL } else { BG };
-        let bg = CreateSolidBrush(COLORREF(bg_color));
-        FillRect(hdc, &rc, bg);
-        let _ = DeleteObject(bg);
+        let bg_br = if fail > 0 && fail % 2 == 1 {
+            tools.br_fail
+        } else {
+            tools.br_bg
+        };
+        FillRect(hdc, &rc, bg_br);
 
-        let pen = CreatePen(PS_SOLID, 1, COLORREF(BORDER));
-        let old_pen = SelectObject(hdc, pen);
+        let old_pen = SelectObject(hdc, tools.pen_border);
         let hollow = windows::Win32::Graphics::Gdi::GetStockObject(
             windows::Win32::Graphics::Gdi::NULL_BRUSH,
         );
@@ -1237,26 +1653,92 @@ mod win {
         );
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_br);
-        let _ = DeleteObject(pen);
 
         SetBkMode(hdc, TRANSPARENT);
-        let (font, small) = overlay_fonts();
+        let (font, small) = (tools.font, tools.small);
         let old_f = SelectObject(hdc, font);
 
-        let (q, prompt, rows, sel, composing, file_sort, file_desc, file_scroll, caret_i) = {
+        let (
+            q,
+            prompt,
+            rows,
+            sel,
+            composing,
+            file_sort,
+            file_desc,
+            file_scroll,
+            caret_i,
+            icon_hints,
+        ) = {
             let g = STATE.lock().ok();
             match g.as_ref().and_then(|x| x.as_ref()) {
-                Some(ln) => (
-                    ln.query.clone(),
-                    ln.prompt_text(),
-                    ln.hits.clone(),
-                    ln.selected,
-                    ln.composing(),
-                    ln.file_sort,
-                    ln.file_sort_desc,
-                    ln.file_scroll,
-                    ln.prompt_caret_index(),
-                ),
+                Some(ln) => {
+                    let scroll_m = crate::search::list_scroll_mode(&ln.query);
+                    let start = if scroll_m {
+                        ln.file_scroll.min(ln.hits.len())
+                    } else {
+                        0
+                    };
+                    let shown = ln.hits.len().saturating_sub(start).min(MAX_ROWS as usize);
+                    let mut hints = Vec::with_capacity(shown);
+                    for h in ln.hits.iter().skip(start).take(shown) {
+                        let hint = if h.kind == katana_core::HitKind::Window
+                            && !h.id.starts_with("cmd:")
+                        {
+                            let hwnd_id = h
+                                .id
+                                .strip_prefix("win:")
+                                .or_else(|| h.id.strip_prefix("winpin:"))
+                                .or_else(|| {
+                                    h.id.strip_prefix("winalpha:")
+                                        .and_then(|r| r.split(':').next())
+                                })
+                                .and_then(|s| s.parse::<isize>().ok());
+                            if let Some(exe) = hwnd_id.and_then(|id| ln.engine.window_exe_path(id))
+                            {
+                                RowIconHint::Path(exe.to_string(), false)
+                            } else {
+                                RowIconHint::None
+                            }
+                        } else if h.kind == katana_core::HitKind::Keyword {
+                            if let Some(kw_name) = h.id.strip_prefix("kw:") {
+                                if let Some(kw) =
+                                    katana_core::find_keyword(&ln.engine.keywords, kw_name)
+                                {
+                                    if let Some(p) = &kw.path {
+                                        RowIconHint::Path(
+                                            p.clone(),
+                                            std::path::Path::new(p).is_dir(),
+                                        )
+                                    } else if kw.url.is_some() {
+                                        RowIconHint::Stock(crate::icons::StockKind::Web)
+                                    } else {
+                                        RowIconHint::None
+                                    }
+                                } else {
+                                    RowIconHint::None
+                                }
+                            } else {
+                                RowIconHint::None
+                            }
+                        } else {
+                            RowIconHint::None
+                        };
+                        hints.push(hint);
+                    }
+                    (
+                        ln.query.clone(),
+                        ln.prompt_text(),
+                        ln.hits.clone(),
+                        ln.selected,
+                        ln.composing(),
+                        ln.file_sort,
+                        ln.file_sort_desc,
+                        ln.file_scroll,
+                        ln.prompt_caret_index(),
+                        hints,
+                    )
+                }
                 None => (
                     String::new(),
                     String::new(),
@@ -1267,6 +1749,7 @@ mod win {
                     false,
                     0,
                     0,
+                    Vec::new(),
                 ),
             }
         };
@@ -1288,28 +1771,24 @@ mod win {
         let _ = TextOutW(hdc, x0, 18, &wide);
         if !empty {
             let cx = (x0 + caret_px).clamp(pad_l, rc.right - pad_r - 2);
-            let caret_br = CreateSolidBrush(COLORREF(ACCENT));
             let caret_rc = RECT {
                 left: cx,
                 top: 16,
                 right: cx + 2,
                 bottom: 40,
             };
-            FillRect(hdc, &caret_rc, caret_br);
-            let _ = DeleteObject(caret_br);
+            FillRect(hdc, &caret_rc, tools.br_accent);
         }
         let _ = RestoreDC(hdc, saved);
 
         // accent strip
-        let accent = CreateSolidBrush(COLORREF(ACCENT));
         let bar = RECT {
             left: 0,
             top: 14,
             right: 3,
             bottom: 42,
         };
-        FillRect(hdc, &bar, accent);
-        let _ = DeleteObject(accent);
+        FillRect(hdc, &bar, tools.br_accent);
 
         let file_mode = crate::search::is_file_blade(&q);
         let scroll_mode = crate::search::list_scroll_mode(&q);
@@ -1323,7 +1802,7 @@ mod win {
                 }
                 format!("{} {}", label, if file_desc { "▼" } else { "▲" })
             };
-            let draw_hdr = |hdc: windows::Win32::Graphics::Gdi::HDC, x: i32, col: crate::search::FileSort, label: &str| {
+            let draw_hdr = |hdc: HDC, x: i32, col: crate::search::FileSort, label: &str| {
                 let active = file_sort == col;
                 SetTextColor(hdc, COLORREF(if active { TEXT } else { MUTED }));
                 let w: Vec<u16> = mark(col, label).encode_utf16().collect();
@@ -1333,12 +1812,10 @@ mod win {
             draw_hdr(hdc, 340, crate::search::FileSort::Modified, "Date modified");
             draw_hdr(hdc, 500, crate::search::FileSort::Type, "Type");
             draw_hdr(hdc, 650, crate::search::FileSort::Size, "Size");
-            let line = CreatePen(PS_SOLID, 1, COLORREF(BORDER));
-            let old_p = SelectObject(hdc, line);
+            let old_p = SelectObject(hdc, tools.pen_border);
             let _ = MoveToEx(hdc, 12, y0 + 16, None);
             let _ = LineTo(hdc, rc.right - 12, y0 + 16);
             SelectObject(hdc, old_p);
-            let _ = DeleteObject(line);
             y0 += 20;
         }
         let list_top = y0;
@@ -1352,30 +1829,58 @@ mod win {
             let abs = start + i;
             let y = y0 + (i as i32) * row_h;
             let awake_on = h.id == "cmd:/awake" && crate::keepawake::is_on();
-            if abs == sel || awake_on {
-                let fill = if awake_on { ACCENT } else { ROW_SEL };
-                let selb = CreateSolidBrush(COLORREF(fill));
+            let win_pinned = crate::search::is_pinned_window_hit(h);
+            if abs == sel || awake_on || win_pinned {
+                let fill = if awake_on {
+                    tools.br_accent
+                } else if abs == sel {
+                    tools.br_row_sel
+                } else {
+                    tools.br_pin_tint
+                };
                 let rr = RECT {
                     left: 8,
                     top: y,
                     right: rc.right - 8,
                     bottom: y + row_h - 2,
                 };
-                FillRect(hdc, &rr, selb);
-                let _ = DeleteObject(selb);
-                let mark = CreateSolidBrush(COLORREF(if awake_on { TEXT } else { ACCENT }));
+                FillRect(hdc, &rr, fill);
+                let mark = if awake_on {
+                    tools.br_text
+                } else {
+                    tools.br_accent
+                };
                 let mk = RECT {
                     left: 8,
                     top: y + 6,
-                    right: 11,
+                    right: if win_pinned { 12 } else { 11 },
                     bottom: y + row_h - 8,
                 };
                 FillRect(hdc, &mk, mark);
-                let _ = DeleteObject(mark);
             }
-            draw_item_icon(hdc, 16, y + if file_mode { 6 } else { 10 }, h);
+            let hint = icon_hints.get(i).unwrap_or(&RowIconHint::None);
+            draw_item_icon(hdc, tools, 16, y, row_h, h, hint);
             SetTextColor(hdc, COLORREF(TEXT));
             SelectObject(hdc, if file_mode { small } else { font });
+            let win_bar_pct = if h.kind == katana_core::HitKind::Window {
+                crate::search::window_opacity_from_subtitle(&h.subtitle).filter(|&pct| pct < 100)
+            } else {
+                None
+            };
+            let todo_bar_pct = if !file_mode && h.kind == katana_core::HitKind::Todo {
+                todo_percent_from_subtitle(&h.subtitle)
+            } else {
+                None
+            };
+            let has_right_bar = win_bar_pct.is_some() || todo_bar_pct.is_some();
+            let text_right = if has_right_bar {
+                rc.right - 102
+            } else if scroll_mode {
+                rc.right - SCROLLBAR_W - 14
+            } else {
+                rc.right - 16
+            }
+            .max(48);
             let mut title: Vec<u16> = h.title.encode_utf16().collect();
             if file_mode {
                 // Keep the name out of the date / type / size columns.
@@ -1392,7 +1897,18 @@ mod win {
                     DT_END_ELLIPSIS | DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER,
                 );
             } else {
-                let _ = TextOutW(hdc, 40, y + 4, &title);
+                let mut tr = RECT {
+                    left: 40,
+                    top: y + 2,
+                    right: text_right,
+                    bottom: y + 22,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut title,
+                    &mut tr,
+                    DT_END_ELLIPSIS | DT_SINGLELINE | DT_NOPREFIX,
+                );
             }
             SetTextColor(hdc, COLORREF(MUTED));
             SelectObject(hdc, small);
@@ -1418,29 +1934,40 @@ mod win {
                 let _ = TextOutW(hdc, 500, y + 6, &typ_w);
                 let _ = TextOutW(hdc, 650, y + 6, &sz_w);
             } else if !file_mode {
-                if h.kind == katana_core::HitKind::File {
-                    let typ = h.type_name.as_deref().unwrap_or(if h.is_dir {
-                        "File folder"
+                let sub = if h.kind == katana_core::HitKind::File {
+                    if h.is_dir {
+                        format!("Folder  ·  {}", h.subtitle)
                     } else {
-                        "File"
-                    });
-                    let sz = match h.size {
-                        Some(n) => katana_index::format_size(n),
-                        None if h.is_dir => String::new(),
-                        None => "—".into(),
-                    };
-                    let sub = format!("{typ}   {sz}   {}", h.subtitle);
-                    let sw: Vec<u16> = sub.encode_utf16().collect();
-                    let _ = TextOutW(hdc, 40, y + 22, &sw);
-                } else {
-                    let sub = crate::search::row_detail(h);
-                    let sw: Vec<u16> = sub.encode_utf16().collect();
-                    let _ = TextOutW(hdc, 40, y + 22, &sw);
-                    if h.kind == katana_core::HitKind::Todo {
-                        if let Some(pct) = todo_percent_from_subtitle(&h.subtitle) {
-                            draw_todo_bar(hdc, rc.right - 92, y + 12, 68, 8, pct);
+                        let typ = h.type_name.as_deref().unwrap_or("File");
+                        match h.size {
+                            Some(n) => {
+                                format!("{typ}  ·  {}  ·  {}", katana_index::format_size(n), h.subtitle)
+                            }
+                            None => format!("{typ}  ·  {}", h.subtitle),
                         }
                     }
+                } else if h.kind == katana_core::HitKind::App {
+                    h.subtitle.clone()
+                } else {
+                    crate::search::row_detail(h)
+                };
+                let mut sw: Vec<u16> = sub.encode_utf16().collect();
+                let mut sr = RECT {
+                    left: 40,
+                    top: y + 22,
+                    right: text_right,
+                    bottom: y + row_h - 2,
+                };
+                let _ = DrawTextW(
+                    hdc,
+                    &mut sw,
+                    &mut sr,
+                    DT_END_ELLIPSIS | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                if let Some(pct) = win_bar_pct {
+                    draw_todo_bar(hdc, tools, rc.right - 92, y + 12, 68, 8, pct as i32);
+                } else if let Some(pct) = todo_bar_pct {
+                    draw_todo_bar(hdc, tools, rc.right - 92, y + 12, 68, 8, pct);
                 }
             }
         }
@@ -1455,24 +1982,20 @@ mod win {
                 track_h,
             ) {
                 let bx = rc.right - SCROLLBAR_W - 6;
-                let track = CreateSolidBrush(COLORREF(BORDER));
                 let tr = RECT {
                     left: bx,
                     top: list_top,
                     right: bx + SCROLLBAR_W,
                     bottom: list_top + track_h,
                 };
-                FillRect(hdc, &tr, track);
-                let _ = DeleteObject(track);
-                let thumb = CreateSolidBrush(COLORREF(ACCENT));
+                FillRect(hdc, &tr, tools.br_border);
                 let tm = RECT {
                     left: bx + 2,
                     top: list_top + ty,
                     right: bx + SCROLLBAR_W - 2,
                     bottom: list_top + ty + th,
                 };
-                FillRect(hdc, &tm, thumb);
-                let _ = DeleteObject(thumb);
+                FillRect(hdc, &tm, tools.br_accent);
             }
         }
 
@@ -1492,8 +2015,19 @@ mod win {
                 if let Some(h) = rows.get(sel) {
                     let path_txt =
                         crate::search::launch_path(h).unwrap_or_else(|| h.subtitle.clone());
-                    let path_w: Vec<u16> = path_txt.encode_utf16().collect();
-                    let _ = TextOutW(hdc, 20, foot_y + 14, &path_w);
+                    let mut path_w: Vec<u16> = path_txt.encode_utf16().collect();
+                    let mut pr = RECT {
+                        left: 20,
+                        top: foot_y + 14,
+                        right: (rc.right - 16).max(48),
+                        bottom: foot_y + 30,
+                    };
+                    let _ = DrawTextW(
+                        hdc,
+                        &mut path_w,
+                        &mut pr,
+                        DT_END_ELLIPSIS | DT_SINGLELINE | DT_NOPREFIX,
+                    );
                 }
             }
             if let Some(h) = rows.get(sel) {
@@ -1506,15 +2040,13 @@ mod win {
                         if let Some((tw, th, bgra)) = preview {
                             let x = 20;
                             let y = foot_y + 22;
-                            let frame = CreatePen(PS_SOLID, 1, COLORREF(BORDER));
-                            let old_p = SelectObject(hdc, frame);
+                            let old_p = SelectObject(hdc, tools.pen_border);
                             let _ = MoveToEx(hdc, x - 1, y - 1, None);
                             let _ = LineTo(hdc, x + tw as i32 + 1, y - 1);
                             let _ = LineTo(hdc, x + tw as i32 + 1, y + th as i32 + 1);
                             let _ = LineTo(hdc, x - 1, y + th as i32 + 1);
                             let _ = LineTo(hdc, x - 1, y - 1);
                             SelectObject(hdc, old_p);
-                            let _ = DeleteObject(frame);
                             blit_bgra(hdc, x, y, tw as i32, th as i32, &bgra);
                         }
                     }
@@ -1523,47 +2055,50 @@ mod win {
         }
 
         SelectObject(hdc, old_f);
-        let _ = EndPaint(hwnd, &ps);
-    }
-
-    fn ensure_icon_file() -> std::path::PathBuf {
-        let ico = include_bytes!("../assets/katana.ico");
-        let dir = crate::persist::data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("katana.ico");
-        let stale = match std::fs::read(&path) {
-            Ok(b) => b.as_slice() != ico.as_slice(),
-            Err(_) => true,
-        };
-        if stale {
-            let _ = std::fs::write(&path, ico);
+        if let Some(back_dc) = back_opt {
+            let _ = BitBlt(screen_hdc, 0, 0, w, h_px, back_dc, 0, 0, SRCCOPY);
         }
-        path
+        let _ = EndPaint(hwnd, &ps);
     }
 
     pub(super) fn load_app_icon_size(cx: i32, cy: i32) -> windows::Win32::UI::WindowsAndMessaging::HICON {
         use windows::Win32::UI::WindowsAndMessaging::{
-            LoadIconW, LoadImageW, IMAGE_ICON, LR_LOADFROMFILE, IDI_APPLICATION,
+            LoadIconW, LoadImageW, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
         };
-        let path = ensure_icon_file();
-        let w: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
         unsafe {
-            if let Ok(h) = LoadImageW(
-                None,
-                windows::core::PCWSTR(w.as_ptr()),
-                IMAGE_ICON,
-                cx,
-                cy,
-                LR_LOADFROMFILE,
-            ) {
-                return windows::Win32::UI::WindowsAndMessaging::HICON(h.0);
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                if let Ok(h) = LoadImageW(
+                    hinst,
+                    windows::core::PCWSTR(1usize as *const u16),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_DEFAULTCOLOR,
+                ) {
+                    return windows::Win32::UI::WindowsAndMessaging::HICON(h.0);
+                }
             }
             LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
         }
     }
 
     fn load_app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
-        load_app_icon_size(16, 16)
+        let icon = load_app_icon_size(16, 16);
+        TRAY_ICON.store(icon.0 as isize, Ordering::SeqCst);
+        icon
+    }
+
+    unsafe fn destroy_cached_icons() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+        let t = TRAY_ICON.swap(0, Ordering::SeqCst);
+        if t != 0 {
+            let _ = DestroyIcon(HICON(t as *mut _));
+        }
+        let w = WND_ICON.swap(0, Ordering::SeqCst);
+        if w != 0 {
+            let _ = DestroyIcon(HICON(w as *mut _));
+        }
+        crate::icons::clear_all();
     }
 
     unsafe fn add_tray(hwnd: HWND) {
@@ -1649,7 +2184,7 @@ mod win {
                     || matches!(ln.engine.route_str(&ln.query), katana_core::Route::KeepAwake)
                 {
                     let q = ln.query.clone();
-                    ln.set_query(&q);
+                    ln.update_query(&q);
                 }
             }
         }
@@ -1672,6 +2207,21 @@ mod win {
                 w!("Keep screen awake")
             };
             let _ = AppendMenuW(menu, awake_flags, MENU_AWAKE, awake_label);
+            let _ = AppendMenuW(menu, MF_STRING, MENU_WIN, w!("Windows (pin / opacity)…"));
+            let modified = crate::window_ops::modified_count();
+            if modified > 0 {
+                let label: Vec<u16> = format!(
+                    "Reset pinned && transparent windows ({modified})\0"
+                )
+                .encode_utf16()
+                .collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_WIN_RESET,
+                    windows::core::PCWSTR(label.as_ptr()),
+                );
+            }
             let _ = AppendMenuW(menu, MF_STRING, MENU_KW, w!("Edit shortcuts…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_TODO, w!("Edit todos…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SET, w!("Settings…"));
@@ -1704,20 +2254,31 @@ mod win {
     }
 
     fn hide(hwnd: HWND) {
+        if !VISIBLE.swap(false, Ordering::SeqCst) {
+            return;
+        }
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            release_backbuffer();
         }
-        VISIBLE.store(false, Ordering::SeqCst);
         LAST_H.store(0, Ordering::Relaxed);
         LAST_W.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(ln) = g.as_mut() {
+                ln.on_hide();
+            }
+        }
+        crate::icons::trim_on_hide();
+        trim_working_set();
     }
 
     fn show_blade(hwnd: HWND, query: &str) {
         remember_foreground(hwnd);
-        ingest_clipboard();
+        // Fast non-blocking check: skip retry sleeps when opening overlay.
+        ingest_clipboard(1);
         if let Ok(mut g) = STATE.lock() {
             if let Some(ln) = g.as_mut() {
-                ln.set_query(query);
+                ln.update_query(query);
             }
         }
         VISIBLE.store(true, Ordering::SeqCst);
@@ -1763,6 +2324,7 @@ mod win {
         if !smoke && !claim_singleton() {
             return Ok(());
         }
+        let _com = crate::icons::init_com();
         let splash = if smoke {
             None
         } else {
@@ -1781,19 +2343,18 @@ mod win {
             Launcher::open_default(false)?
         };
         *STATE.lock().map_err(|e| e.to_string())? = Some(launcher);
-        if let Some(s) = splash {
-            s.finish();
-        }
 
         unsafe {
             let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
             let class = w!("KatanaOverlay");
+            let wnd_icon = load_app_icon_size(32, 32);
+            WND_ICON.store(wnd_icon.0 as isize, Ordering::SeqCst);
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
                 lpfnWndProc: Some(wndproc),
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hIcon: load_app_icon_size(32, 32),
+                hIcon: wnd_icon,
                 lpszClassName: class,
                 ..Default::default()
             };
@@ -1820,6 +2381,7 @@ mod win {
                 SetLayeredWindowAttributes, LWA_ALPHA,
             };
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 245, LWA_ALPHA);
+            apply_dwm_round_once(hwnd);
             apply_round(hwnd, PALETTE_W, H_BAR);
             let _ = ShowWindow(hwnd, SW_HIDE);
             add_tray(hwnd);
@@ -1830,13 +2392,21 @@ mod win {
                     .spawn(|| {
                         lower_thread_priority();
                         let (files, apps, bookmarks) = crate::launcher::build_indexes();
-                        if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.engine.files = files;
-                                ln.engine.apps = apps;
-                                ln.engine.bookmarks = bookmarks;
-                            }
-                        }
+                        let old = if let Ok(mut g) = STATE.lock() {
+                            g.as_mut().map(|ln| {
+                                let prev = (
+                                    std::mem::replace(&mut ln.engine.files, files),
+                                    std::mem::replace(&mut ln.engine.apps, apps),
+                                    std::mem::replace(&mut ln.engine.bookmarks, bookmarks),
+                                );
+                                ln.engine.refresh_folders();
+                                prev
+                            })
+                        } else {
+                            None
+                        };
+                        drop(old);
+                        trim_working_set();
                     })
                     .ok();
             }
@@ -1845,6 +2415,8 @@ mod win {
             let _ = AddClipboardFormatListener(hwnd);
 
             let settings = crate::persist::Settings::load(&crate::persist::settings_path());
+            OPACITY_STEP.store(settings.opacity_step as i32, Ordering::SeqCst);
+            RESTORE_WINDOWS_ON_EXIT.store(settings.restore_windows_on_exit, Ordering::SeqCst);
             let reg = |id: i32, spec: &str, fallback_mod: HOT_KEY_MODIFIERS, fallback_vk: u32| {
                 if let Some((mods, vk)) = crate::persist::parse_hotkey(spec) {
                     let _ = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk);
@@ -1852,6 +2424,13 @@ mod win {
                     let _ = RegisterHotKey(hwnd, id, fallback_mod, fallback_vk);
                 }
             };
+            let reg_opt =
+                |id: i32, spec: &str, fallback_mod: HOT_KEY_MODIFIERS, fallback_vk: u32| {
+                    if spec.trim().is_empty() {
+                        return;
+                    }
+                    reg(id, spec, fallback_mod, fallback_vk);
+                };
             reg(HOT_PALETTE, &settings.hotkey, MOD_ALT, 0x20);
             reg(
                 HOT_CLIP,
@@ -1865,6 +2444,24 @@ mod win {
                 MOD_WIN | MOD_ALT,
                 0x20,
             );
+            reg_opt(
+                HOT_PIN,
+                &settings.pin_hotkey,
+                MOD_WIN | MOD_ALT,
+                b'T' as u32,
+            );
+            reg_opt(
+                HOT_ALPHA_DOWN,
+                &settings.opacity_down_hotkey,
+                MOD_WIN | MOD_ALT,
+                0x28,
+            );
+            reg_opt(
+                HOT_ALPHA_UP,
+                &settings.opacity_up_hotkey,
+                MOD_WIN | MOD_ALT,
+                0x26,
+            );
             let _ = RegisterHotKey(hwnd, HOT_SHOT_REGION, HOT_KEY_MODIFIERS(0), 0x2C);
             let _ = RegisterHotKey(hwnd, HOT_SHOT_WIN, MOD_ALT, 0x2C);
             let _ = RegisterHotKey(hwnd, HOT_SHOT_SCREEN, MOD_CONTROL, 0x2C);
@@ -1875,59 +2472,71 @@ mod win {
                     .name("katana-usn".into())
                     .spawn(|| {
                         lower_thread_priority();
-                        if let Some(letter) = std::env::var("SystemDrive")
+                        let Some(letter) = std::env::var("SystemDrive")
                             .ok()
                             .and_then(|s| s.chars().next())
-                        {
-                            let mut cur = katana_index::open_usn_cursor(letter).unwrap_or(
-                                katana_index::UsnCursor {
-                                    journal_id: 0,
-                                    next_usn: 0,
-                                },
-                            );
-                            loop {
-                                let rebuild = {
-                                    let mut g = match STATE.lock() {
-                                        Ok(g) => g,
-                                        Err(_) => break,
-                                    };
-                                    match g.as_mut() {
-                                        Some(ln) => {
-                                            match std::panic::catch_unwind(
-                                                std::panic::AssertUnwindSafe(|| {
-                                                    katana_index::poll_usn(
-                                                        letter,
-                                                        &mut cur,
-                                                        &mut ln.engine.files,
-                                                    )
-                                                }),
-                                            ) {
-                                                Ok(Ok(_)) => false,
-                                                Ok(Err(katana_index::IndexError::NeedsRebuild)) => {
-                                                    true
-                                                }
-                                                _ => false,
-                                            }
-                                        }
-                                        None => false,
-                                    }
+                        else {
+                            return;
+                        };
+                        // Exit immediately when non-elevated (no zombie thread / 750ms STATE locks).
+                        let Ok(mut cur) = katana_index::open_usn_cursor(letter) else {
+                            return;
+                        };
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_millis(750));
+                            // Probe USN cursor outside STATE.lock(); skip locking if nothing changed.
+                            let live = match katana_index::open_usn_cursor(letter) {
+                                Ok(c) => c,
+                                Err(_) => return,
+                            };
+                            if live == cur {
+                                continue;
+                            }
+                            let rebuild = {
+                                let mut g = match STATE.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => break,
                                 };
-                                if rebuild {
-                                    let files = crate::launcher::rebuild_file_index();
-                                    if let Ok(mut g) = STATE.lock() {
-                                        if let Some(ln) = g.as_mut() {
-                                            ln.engine.files = files;
+                                match g.as_mut() {
+                                    Some(ln) => {
+                                        match std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                katana_index::poll_usn(
+                                                    letter,
+                                                    &mut cur,
+                                                    &mut ln.engine.files,
+                                                )
+                                            }),
+                                        ) {
+                                            Ok(Ok(_)) => false,
+                                            Ok(Err(katana_index::IndexError::NeedsRebuild)) => true,
+                                            _ => false,
                                         }
                                     }
-                                    if let Ok(c) = katana_index::open_usn_cursor(letter) {
-                                        cur = c;
-                                    }
+                                    None => break,
                                 }
-                                std::thread::sleep(std::time::Duration::from_millis(750));
+                            };
+                            if rebuild {
+                                let files = crate::launcher::rebuild_file_index();
+                                let old = if let Ok(mut g) = STATE.lock() {
+                                    g.as_mut()
+                                        .map(|ln| std::mem::replace(&mut ln.engine.files, files))
+                                } else {
+                                    None
+                                };
+                                drop(old);
+                                trim_working_set();
+                                if let Ok(c) = katana_index::open_usn_cursor(letter) {
+                                    cur = c;
+                                }
                             }
                         }
                     })
                     .ok();
+            }
+
+            if let Some(s) = splash {
+                s.finish();
             }
 
             if smoke {
@@ -1962,6 +2571,16 @@ pub fn run(smoke: bool) -> Result<(), String> {
 #[cfg(windows)]
 pub(crate) fn load_app_icon_size(cx: i32, cy: i32) -> windows::Win32::UI::WindowsAndMessaging::HICON {
     win::load_app_icon_size(cx, cy)
+}
+
+#[cfg(windows)]
+pub(crate) fn last_target_hwnd() -> isize {
+    win::last_target_hwnd()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn last_target_hwnd() -> isize {
+    0
 }
 
 #[cfg(not(windows))]

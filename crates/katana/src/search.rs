@@ -2,8 +2,8 @@
 
 use katana_clip::ClipStore;
 use katana_core::{
-    default_keywords, eval_calc, find_keyword, merge_hits, route, score_hit, Query, Route,
-    Hit, HitKind,
+    default_keywords, eval_calc, find_keyword, merge_hits, route, with_fuzzy_engine, FuzzyEngine,
+    Hit, HitKind, Query, Route,
 };
 use katana_index::NameIndex;
 use katana_todo::Store as TodoStore;
@@ -17,6 +17,9 @@ pub struct Engine {
     pub files: NameIndex,
     pub bookmarks: Vec<Bookmark>,
     pub recents: Vec<Hit>,
+    pub folder_hits: Vec<Hit>,
+    pub win_snapshot: Option<Vec<crate::window_ops::WindowInfo>>,
+    pub browse_cache: Option<(std::path::PathBuf, Vec<Hit>)>,
 }
 
 impl Engine {
@@ -27,7 +30,78 @@ impl Engine {
             files,
             bookmarks: Vec::new(),
             recents: Vec::new(),
+            folder_hits: crate::launcher::well_known_folder_hits(),
+            win_snapshot: None,
+            browse_cache: None,
         }
+    }
+
+    pub fn refresh_folders(&mut self) {
+        self.folder_hits = crate::launcher::well_known_folder_hits();
+    }
+
+    pub fn refresh_windows(&mut self) {
+        self.win_snapshot = Some(crate::window_ops::list_windows());
+    }
+
+    pub fn clear_window_snapshot(&mut self) {
+        self.win_snapshot = None;
+    }
+
+    pub fn window_exe_path(&self, hwnd: isize) -> Option<&str> {
+        self.win_snapshot
+            .as_deref()?
+            .iter()
+            .find(|w| w.hwnd == hwnd)
+            .map(|w| w.exe_path.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn ensure_browse_dir(&mut self, dir: &std::path::Path) {
+        if self
+            .browse_cache
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == dir)
+        {
+            return;
+        }
+        let entries = read_dir_hits(dir);
+        self.browse_cache = Some((dir.to_path_buf(), entries));
+    }
+
+    pub fn clear_browse_cache(&mut self) {
+        self.browse_cache = None;
+    }
+
+    fn matching_cached_folders(&self, query: &str, unified: bool) -> Vec<Hit> {
+        let q = query.trim();
+        if q.is_empty() {
+            return self.folder_hits.clone();
+        }
+        let ql = q.to_ascii_lowercase();
+        let needle = ql.as_bytes();
+        let (s_exact, s_prefix, s_sub) = if unified {
+            (0.97, 0.90, 0.78)
+        } else {
+            (1.0, 0.97, 0.80)
+        };
+        self.folder_hits
+            .iter()
+            .filter_map(|h| {
+                let score = if h.title.eq_ignore_ascii_case(&ql) {
+                    s_exact
+                } else if starts_ignore_ascii(&h.title, needle) {
+                    s_prefix
+                } else if contains_ignore_ascii(&h.title, needle) {
+                    s_sub
+                } else {
+                    return None;
+                };
+                let mut cloned = h.clone();
+                cloned.score = score;
+                Some(cloned)
+            })
+            .collect()
     }
 
     pub fn is_keyword(&self, verb: &str) -> bool {
@@ -110,14 +184,30 @@ impl Engine {
                 }
             }
             Route::Files { query } => {
+                if let Some((dir, filter)) = parse_browse_rest(query) {
+                    let cached = self
+                        .browse_cache
+                        .as_ref()
+                        .filter(|(d, _)| d == &dir)
+                        .map(|(_, v)| v.as_slice());
+                    return match cached {
+                        Some(entries) => filter_browse_hits(&dir, entries, filter, limit),
+                        None => {
+                            let entries = read_dir_hits(&dir);
+                            filter_browse_hits(&dir, &entries, filter, limit)
+                        }
+                    };
+                }
                 let q = query.trim();
                 if q.is_empty() {
-                    return crate::launcher::well_known_folder_hits();
+                    return self.folder_hits.clone();
                 }
-                let mut hits = crate::launcher::matching_folder_hits(q);
+                let now = now_unix_secs();
+                let mut hits = self.matching_cached_folders(q, false);
                 hits.extend(search_apps(&self.apps, q, limit.min(8)));
                 for f in self.files.search(q, limit) {
-                    hits.push(file_hit(f));
+                    let score = refine_file_score(q, &f.name, &f.path, f.is_dir, f.modified, now);
+                    hits.push(file_hit_with_score(f, score));
                 }
                 merge_hits(dedupe_by_path(hits, true), limit)
             }
@@ -235,6 +325,31 @@ impl Engine {
                     HitKind::Keyword,
                 )]
             }
+            Route::Pin => {
+                let target = crate::ui::last_target_hwnd();
+                let info = if target == 0 {
+                    None
+                } else {
+                    Some(crate::window_ops::window_info(target))
+                };
+                pin_hits_for(info)
+            }
+            Route::Opacity { arg } => {
+                let target = crate::ui::last_target_hwnd();
+                let info = if target == 0 {
+                    None
+                } else {
+                    Some(crate::window_ops::window_info(target))
+                };
+                opacity_hits_for(info, arg)
+            }
+            Route::Windows { query } => match &self.win_snapshot {
+                Some(snap) => window_hits_from(snap, query, limit),
+                None => {
+                    let windows = crate::window_ops::list_windows();
+                    window_hits_from(&windows, query, limit)
+                }
+            },
             Route::Settings | Route::EditKeywords | Route::EditTodos => vec![Hit::new(
                 "studio",
                 "Open editor",
@@ -268,25 +383,51 @@ impl Engine {
                 )]
             }
             Route::Unified { query } => {
+                let now = now_unix_secs();
                 let mut hits = Vec::new();
-                for kw in &self.keywords {
-                    let name = &kw.names[0];
-                    if katana_core::fuzzy_score(query, name).is_some() {
-                        hits.push(Hit::new(
-                            format!("kw:{name}"),
-                            name.clone(),
-                            "shortcut",
-                            score_hit(query, name, HitKind::Keyword, 0, 0.0),
-                            HitKind::Keyword,
-                        ));
+                let folder_paths: std::collections::HashSet<String> = self
+                    .folder_hits
+                    .iter()
+                    .filter_map(launch_path)
+                    .map(|p| normalize_path_key(&p))
+                    .collect();
+                let q_trim = query.trim();
+                let ql = q_trim.to_ascii_lowercase();
+                let ql_b = ql.as_bytes();
+                let pat = FuzzyEngine::prepare(q_trim);
+                with_fuzzy_engine(|eng| {
+                    for kw in &self.keywords {
+                        // Skip folder keywords already surfaced as browsable HitKind::File folders.
+                        if let Some(p) = &kw.path {
+                            if folder_paths.contains(&normalize_path_key(p)) {
+                                continue;
+                            }
+                        }
+                        let name = &kw.names[0];
+                        if let Some(nucleo) = eng.score_prepared(&pat, name) {
+                            let score = if starts_ignore_ascii(name, ql_b) {
+                                0.86
+                            } else {
+                                (0.40 + 0.30 * nucleo).clamp(0.40, 0.70)
+                            };
+                            hits.push(Hit::new(
+                                format!("kw:{name}"),
+                                name.clone(),
+                                "shortcut",
+                                score,
+                                HitKind::Keyword,
+                            ));
+                        }
                     }
+                });
+                hits.extend(self.matching_cached_folders(q_trim, true));
+                hits.extend(bookmark_hits(&self.bookmarks, q_trim, limit));
+                hits.extend(search_apps(&self.apps, q_trim, limit));
+                for f in self.files.search(q_trim, limit) {
+                    let score = refine_file_score(q_trim, &f.name, &f.path, f.is_dir, f.modified, now);
+                    hits.push(file_hit_with_score(f, score));
                 }
-                hits.extend(bookmark_hits(&self.bookmarks, query, limit));
-                hits.extend(search_apps(&self.apps, query, limit));
-                for f in self.files.search(query, limit) {
-                    hits.push(file_hit(f));
-                }
-                merge_hits(dedupe_by_path(hits, false), limit)
+                merge_hits(dedupe_unified_hits(dedupe_by_path(hits, false)), limit)
             }
         }
     }
@@ -345,12 +486,13 @@ fn shortcut_hits(engine: &Engine, query: &str, limit: usize) -> Vec<Hit> {
         ));
     }
     let ql = q.to_ascii_lowercase();
+    let ql_b = ql.as_bytes();
     for kw in &engine.keywords {
         if q.is_empty()
             || kw
                 .names
                 .iter()
-                .any(|n| n.to_ascii_lowercase().contains(&ql))
+                .any(|n| contains_ignore_ascii(n, ql_b))
         {
             hits.push(Hit::new(
                 format!("kw:{}", kw.names[0]),
@@ -383,23 +525,70 @@ fn bookmark_hits(bookmarks: &[Bookmark], query: &str, limit: usize) -> Vec<Hit> 
         }
         return hits;
     }
-    let mut eng = katana_core::FuzzyEngine::new();
-    let pat = katana_core::FuzzyEngine::prepare(q);
+    let pat = FuzzyEngine::prepare(q);
     let ql = q.to_ascii_lowercase();
-    for b in bookmarks {
-        let score = eng
-            .score_prepared(&pat, &b.title)
-            .or_else(|| {
-                b.url
-                    .to_ascii_lowercase()
-                    .contains(&ql)
-                    .then_some(0.5)
-            });
-        if let Some(score) = score {
-            hits.push(bookmark_hit(b, score));
+    let ql_b = ql.as_bytes();
+    with_fuzzy_engine(|eng| {
+        for b in bookmarks {
+            let score = if b.title.eq_ignore_ascii_case(&ql) {
+                Some(0.88)
+            } else if starts_ignore_ascii(&b.title, ql_b) {
+                Some(0.80)
+            } else if let Some(nucleo) = eng.score_prepared(&pat, &b.title) {
+                Some((0.35 + 0.30 * nucleo).clamp(0.35, 0.65))
+            } else if contains_ignore_ascii(&b.url, ql_b) {
+                Some(0.48)
+            } else {
+                None
+            };
+            if let Some(score) = score {
+                hits.push(bookmark_hit(b, score));
+            }
         }
-    }
+    });
     merge_hits(hits, limit)
+}
+
+fn starts_ignore_ascii(hay: &str, needle_lower: &[u8]) -> bool {
+    let h = hay.as_bytes();
+    h.len() >= needle_lower.len()
+        && h.iter()
+            .zip(needle_lower)
+            .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+}
+
+fn contains_ignore_ascii(hay: &str, needle_lower: &[u8]) -> bool {
+    let h = hay.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > h.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_idx = nlen - 1;
+    let last = needle_lower[last_idx];
+    let end = h.len() - last_idx;
+    let mut i = 0;
+    while i < end {
+        if h[i].to_ascii_lowercase() == first && h[i + last_idx].to_ascii_lowercase() == last {
+            let mut ok = true;
+            let mut j = 1;
+            while j < last_idx {
+                if h[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    ok = false;
+                    break;
+                }
+                j += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn bookmark_hit(b: &Bookmark, score: f32) -> Hit {
@@ -417,6 +606,7 @@ fn command_hits() -> Vec<Hit> {
         ("/todo", Some('t'), "Tasks", HitKind::Todo),
         ("/clip", Some('c'), "Clipboard history", HitKind::Clip),
         ("/shot", Some('s'), "Region, window, or page", HitKind::Shot),
+        ("/win", Some('w'), "Pin on top & opacity", HitKind::Window),
         ("/awake", None, "Keep screen awake", HitKind::Keyword),
         ("/settings", None, "Shortcuts, todos, hotkeys", HitKind::Keyword),
     ]
@@ -455,7 +645,7 @@ fn command_hits() -> Vec<Hit> {
 /// so the kind (`todo`, `keyword`, …) is not repeated in front of the description.
 pub fn row_detail(h: &Hit) -> String {
     let sub = h.subtitle.trim();
-    if h.id.starts_with("cmd:") {
+    if h.id.starts_with("cmd:") || h.kind == HitKind::Window {
         return sub.to_string();
     }
     let kind = format!("{:?}", h.kind).to_ascii_lowercase();
@@ -486,9 +676,234 @@ pub fn is_file_blade(q: &str) -> bool {
     matches!(katana_core::slash_verb(q), Some("f" | "file" | "files"))
 }
 
-/// File browser, clipboard history, and todo list share wheel + scrollbar.
+pub fn is_win_blade(q: &str) -> bool {
+    matches!(katana_core::slash_verb(q), Some("win" | "windows" | "w"))
+}
+
+pub fn is_pinned_window_hit(h: &Hit) -> bool {
+    h.kind == HitKind::Window && h.subtitle.contains("● PINNED")
+}
+
+/// Extract opacity percent from a window row subtitle (e.g. `"● PINNED  ·  70%  ·  Code.exe"`).
+pub fn window_opacity_from_subtitle(sub: &str) -> Option<u8> {
+    for part in sub.split('·') {
+        let t = part.trim();
+        if let Some(num) = t.strip_suffix('%') {
+            if let Ok(v) = num.trim().parse::<u8>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn window_display_name(w: &crate::window_ops::WindowInfo) -> String {
+    let t = w.title.trim();
+    if !t.is_empty() {
+        return t.to_string();
+    }
+    let p = w.process_name.trim();
+    if !p.is_empty() {
+        return p.to_string();
+    }
+    "(Untitled)".into()
+}
+
+pub fn pin_hits_for(
+    info: Option<Result<crate::window_ops::WindowInfo, crate::window_ops::WinOpError>>,
+) -> Vec<Hit> {
+    match info {
+        None => vec![Hit::new(
+            "win:err",
+            "No target window",
+            "Focus a window before opening Katana",
+            1.0,
+            HitKind::Window,
+        )],
+        Some(Err(err)) => vec![Hit::new(
+            "win:err",
+            "Cannot pin window",
+            err.user_message(),
+            1.0,
+            HitKind::Window,
+        )],
+        Some(Ok(w)) => {
+            let name = window_display_name(&w);
+            let (title, sub) = if w.is_topmost {
+                (
+                    format!("Unpin  ·  {name}"),
+                    "● PINNED (always on top)  ·  ↵ unpin".to_string(),
+                )
+            } else {
+                (
+                    format!("Pin on top  ·  {name}"),
+                    "↵ keep window always on top".to_string(),
+                )
+            };
+            vec![Hit::new(
+                format!("winpin:{}", w.hwnd),
+                title,
+                sub,
+                1.0,
+                HitKind::Window,
+            )]
+        }
+    }
+}
+
+const OPACITY_PRESETS: &[u8] = &[100, 85, 70, 50, 30];
+
+pub fn opacity_hits_for(
+    info: Option<Result<crate::window_ops::WindowInfo, crate::window_ops::WinOpError>>,
+    arg: &str,
+) -> Vec<Hit> {
+    let w = match info {
+        None => {
+            return vec![Hit::new(
+                "win:err",
+                "No target window",
+                "Focus a window before opening Katana",
+                1.0,
+                HitKind::Window,
+            )];
+        }
+        Some(Err(err)) => {
+            return vec![Hit::new(
+                "win:err",
+                "Cannot change opacity",
+                err.user_message(),
+                1.0,
+                HitKind::Window,
+            )];
+        }
+        Some(Ok(w)) => w,
+    };
+    let name = window_display_name(&w);
+    if !w.layered_supported {
+        return vec![Hit::new(
+            "win:err",
+            format!("Opacity unsupported  ·  {name}"),
+            crate::window_ops::WinOpError::LayeredUnsupported.user_message(),
+            1.0,
+            HitKind::Window,
+        )];
+    }
+    match crate::window_ops::parse_opacity_arg(arg) {
+        Some(crate::window_ops::OpacityArg::Presets) => OPACITY_PRESETS
+            .iter()
+            .map(|&p| {
+                let mut title = if p == 100 {
+                    "100% (Opaque)".to_string()
+                } else {
+                    format!("{p}%")
+                };
+                if w.opacity_pct == p {
+                    title.push_str("  ● current");
+                }
+                Hit::new(
+                    format!("winalpha:{}:{p}", w.hwnd),
+                    title,
+                    format!("{name}  ·  ↵ set opacity to {p}%"),
+                    1.0,
+                    HitKind::Window,
+                )
+            })
+            .collect(),
+        Some(crate::window_ops::OpacityArg::Percent(p)) => vec![Hit::new(
+            format!("winalpha:{}:{p}", w.hwnd),
+            format!("Set opacity {p}%  ·  {name}"),
+            format!("currently {}%  ·  ↵ apply", w.opacity_pct),
+            1.0,
+            HitKind::Window,
+        )],
+        Some(crate::window_ops::OpacityArg::Delta(d)) => {
+            let next = crate::window_ops::step_opacity_pct(w.opacity_pct, d);
+            vec![Hit::new(
+                format!("winalpha:{}:{next}", w.hwnd),
+                format!("Set opacity {next}% ({d:+}%)  ·  {name}"),
+                format!("currently {}%  ·  ↵ apply", w.opacity_pct),
+                1.0,
+                HitKind::Window,
+            )]
+        }
+        Some(crate::window_ops::OpacityArg::Reset) => vec![Hit::new(
+            format!("winalpha:{}:100", w.hwnd),
+            format!("Reset opacity 100%  ·  {name}"),
+            format!("currently {}%  ·  ↵ restore opaque", w.opacity_pct),
+            1.0,
+            HitKind::Window,
+        )],
+        None => vec![Hit::new(
+            "win:err",
+            "Usage: /alpha 20..100 | +10 | -10 | reset",
+            "Examples: /alpha 70, /alpha -15, /alpha reset",
+            1.0,
+            HitKind::Window,
+        )],
+    }
+}
+
+fn window_row_hit(w: &crate::window_ops::WindowInfo, score: f32) -> Hit {
+    let mut parts: Vec<String> = Vec::new();
+    if w.is_topmost {
+        parts.push("● PINNED".into());
+    }
+    if !w.layered_supported {
+        parts.push("no-alpha".into());
+    } else {
+        parts.push(format!("{}%", w.opacity_pct));
+    }
+    if !w.process_name.trim().is_empty() {
+        parts.push(w.process_name.trim().to_string());
+    }
+    if w.is_minimized {
+        parts.push("minimized".into());
+    }
+    Hit::new(
+        format!("win:{}", w.hwnd),
+        window_display_name(w),
+        parts.join("  ·  "),
+        score,
+        HitKind::Window,
+    )
+}
+
+pub fn window_hits_from(
+    windows: &[crate::window_ops::WindowInfo],
+    query: &str,
+    limit: usize,
+) -> Vec<Hit> {
+    let q = query.trim();
+    if q.is_empty() {
+        return windows
+            .iter()
+            .take(limit)
+            .map(|w| window_row_hit(w, 1.0))
+            .collect();
+    }
+    let pat = FuzzyEngine::prepare(q);
+    let mut hits = Vec::new();
+    with_fuzzy_engine(|eng| {
+        for w in windows {
+            let title_score = eng.score_prepared(&pat, &w.title);
+            let proc_score = eng.score_prepared(&pat, &w.process_name);
+            let best = match (title_score, proc_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b * 0.9),
+                (None, None) => None,
+            };
+            if let Some(score) = best {
+                hits.push(window_row_hit(w, score));
+            }
+        }
+    });
+    merge_hits(hits, limit)
+}
+
+/// File browser, clipboard history, todo list, and window list share wheel + scrollbar.
 pub fn list_scroll_mode(q: &str) -> bool {
-    is_file_blade(q) || is_clip_blade(q) || todo_list_mode(q)
+    is_file_blade(q) || is_clip_blade(q) || todo_list_mode(q) || is_win_blade(q)
 }
 
 /// Visible page size for scrollable lists (matches overlay MAX_ROWS / FILE_PAGE).
@@ -519,7 +934,12 @@ pub fn file_column_at(x: i32) -> FileSort {
 }
 
 pub fn sort_file_hits(hits: &mut [Hit], sort: FileSort, desc: bool) {
-    hits.sort_by(|a, b| {
+    let slice = if hits.first().is_some_and(|h| h.id == "dir:..") {
+        &mut hits[1..]
+    } else {
+        hits
+    };
+    slice.sort_by(|a, b| {
         let ord = match sort {
             FileSort::Score => b
                 .score
@@ -680,11 +1100,162 @@ pub fn is_blade_query(q: &str) -> bool {
     q.trim_start().starts_with('/')
 }
 
-/// One Esc step: `Some("/clip")` from `/clip foo`, `Some("")` from a blade root, `None` to hide.
+/// Parse inline folder browse query `/f C:\dir\sub\[filter]` into `(dir, filter)`.
+pub fn parse_browse_query(raw: &str) -> Option<(std::path::PathBuf, &str)> {
+    if !is_file_blade(raw) {
+        return None;
+    }
+    let trimmed = raw.trim_start();
+    let (_, rest) = trimmed.split_once(char::is_whitespace)?;
+    parse_browse_rest(rest)
+}
+
+fn parse_browse_rest(rest: &str) -> Option<(std::path::PathBuf, &str)> {
+    let s = rest.trim_start();
+    let b = s.as_bytes();
+    let is_drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    let is_unc = b.len() >= 5 && b[0] == b'\\' && b[1] == b'\\';
+    if !is_drive && !is_unc {
+        return None;
+    }
+    let sep = s.rfind(['\\', '/'])?;
+    if is_unc {
+        // Require at least `\\server\share\` so we don't stall on `\\server\`.
+        let seps = s[..=sep].bytes().filter(|&c| c == b'\\' || c == b'/').count();
+        if seps < 4 {
+            return None;
+        }
+    }
+    let dir_part = &s[..=sep];
+    let filter = &s[sep + 1..];
+    Some((std::path::PathBuf::from(dir_part), filter))
+}
+
+/// Format a directory path as a `/f <dir>\` browse prompt.
+pub fn browse_query_for_dir(dir: &std::path::Path) -> String {
+    let s = dir.to_string_lossy();
+    let normalized = s.replace('/', "\\");
+    if normalized.ends_with('\\') {
+        format!("/f {normalized}")
+    } else {
+        format!("/f {normalized}\\")
+    }
+}
+
+/// Step up one directory from `dir` while browsing, or back to `/f` from a drive root.
+pub fn browse_parent_query(dir: &std::path::Path) -> String {
+    let s = dir.to_string_lossy().replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    // Drive root like "C:" has no parent dir.
+    if trimmed.len() <= 2 && trimmed.ends_with(':') {
+        return "/f".to_string();
+    }
+    match std::path::Path::new(trimmed).parent() {
+        Some(p) if !p.as_os_str().is_empty() => browse_query_for_dir(p),
+        _ => "/f".to_string(),
+    }
+}
+
+fn read_dir_hits(dir: &std::path::Path) -> Vec<Hit> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    let parent_disp = compact_dir_display(dir);
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let path = ent.path();
+        let meta = ent.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = meta.as_ref().and_then(|m| if is_dir { None } else { Some(m.len()) });
+        let modified = meta.as_ref().and_then(katana_index::mtime_unix);
+        let mut h = Hit::new(
+            format!("file:{}", path.display()),
+            name.clone(),
+            parent_disp.clone(),
+            if is_dir { 1.0 } else { 0.9 },
+            HitKind::File,
+        );
+        h.is_dir = is_dir;
+        h.size = size;
+        h.modified = modified;
+        h.type_name = Some(katana_index::type_name_of(&name, is_dir));
+        if is_dir {
+            dirs.push(h);
+        } else {
+            files.push(h);
+        }
+    }
+    let cmp_name = |a: &Hit, b: &Hit| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase());
+    dirs.sort_by(cmp_name);
+    files.sort_by(cmp_name);
+    dirs.extend(files);
+    dirs
+}
+
+fn parent_dir_row(dir: &std::path::Path) -> Hit {
+    let up = browse_parent_query(dir);
+    let sub = up.strip_prefix("/f ").unwrap_or("/f").to_string();
+    let mut h = Hit::new("dir:..", "..", sub, 1.1, HitKind::File);
+    h.is_dir = true;
+    h.type_name = Some("Parent folder".into());
+    h
+}
+
+fn filter_browse_hits(dir: &std::path::Path, entries: &[Hit], filter: &str, limit: usize) -> Vec<Hit> {
+    let q = filter.trim();
+    if q.is_empty() {
+        let mut out = Vec::with_capacity(entries.len().min(limit) + 1);
+        out.push(parent_dir_row(dir));
+        out.extend(entries.iter().take(limit.saturating_sub(1)).cloned());
+        return out;
+    }
+    let ql = q.to_ascii_lowercase();
+    let ql_b = ql.as_bytes();
+    let pat = FuzzyEngine::prepare(q);
+    let mut matched = Vec::new();
+    with_fuzzy_engine(|eng| {
+        for h in entries {
+            let base = if h.title.eq_ignore_ascii_case(&ql) {
+                Some(1.0)
+            } else if starts_ignore_ascii(&h.title, ql_b) {
+                Some(0.92)
+            } else if has_word_boundary_match(&h.title, ql_b) {
+                Some(0.84)
+            } else if contains_ignore_ascii(&h.title, ql_b) {
+                Some(0.76)
+            } else {
+                eng.score_prepared(&pat, &h.title)
+                    .map(|s| (0.35 + 0.35 * s).clamp(0.35, 0.70))
+            };
+            if let Some(score) = base {
+                let mut cloned = h.clone();
+                cloned.score = if h.is_dir { (score + 0.02).min(1.0) } else { score };
+                matched.push(cloned);
+            }
+        }
+    });
+    merge_hits(matched, limit)
+}
+
+/// One Esc step: clears browse filter, steps up one folder, returns to blade root, home, or `None` to hide.
 pub fn parent_query(raw: &str) -> Option<String> {
     let q = raw.trim();
     if q.is_empty() {
         return None;
+    }
+    if let Some((dir, filter)) = parse_browse_query(raw) {
+        if !filter.trim().is_empty() {
+            return Some(browse_query_for_dir(&dir));
+        }
+        return Some(browse_parent_query(&dir));
     }
     if let Some(verb) = katana_core::slash_verb(q) {
         let rest = q
@@ -729,15 +1300,26 @@ pub fn blade_footer(q: &str, composing: bool) -> Option<&'static str> {
             Some("↵ capture    /sr region    /sw window    /sf browser    esc back")
         }
         Some("f" | "file" | "files") => {
-            Some("↵ open    ctrl+c copy path    click headers to sort    esc back")
+            if parse_browse_query(q).is_some() {
+                Some("↵ open/browse    shift+↵ explorer    ctrl+c copy path    esc up")
+            } else {
+                Some("↵ open/browse    shift+↵ explorer    ctrl+c copy path    click headers    esc back")
+            }
         }
         Some(
             "apps" | "app" | "a" | "cmd" | "go" | "launch" | "bm" | "b" | "bookmark" | "bookmarks"
                 | "shortcuts" | "sc" | "k" | "kw" | "keywords",
-        ) => Some("↵ open / run    esc back"),
+        ) => Some("↵ open / run    shift+↵ explorer    esc back"),
         Some("awake" | "keepawake" | "ka") => Some("↵ toggle keep-awake    esc back"),
+        Some("win" | "windows" | "w") => {
+            Some("↵ focus    alt+t pin    alt+←/→ opacity    alt+0 reset    esc back")
+        }
+        Some("pin" | "top" | "aot") => Some("↵ toggle always on top    esc back"),
+        Some("alpha" | "opacity" | "op") => {
+            Some("↵ apply opacity    /alpha 20..100 | ±N | reset    esc back")
+        }
         Some(_) => Some("esc back"),
-        None => Some("↵ open    esc hide    ↑↓ select"),
+        None => Some("↵ open/browse    shift+↵ explorer    esc hide    ↑↓ select"),
     }
 }
 
@@ -756,21 +1338,184 @@ fn todo_hit(t: katana_todo::Task) -> Hit {
     )
 }
 
-fn parent_label(path: &str) -> String {
-    std::path::Path::new(path)
-        .parent()
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| path.to_string())
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-fn file_hit(f: katana_index::FileHit) -> Hit {
+fn compact_dir_display(dir: &std::path::Path) -> String {
+    let raw = dir.to_string_lossy();
+    let s = raw.trim_end_matches(['\\', '/']);
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let h = home.trim_end_matches(['\\', '/']);
+        if !h.is_empty() && s.len() >= h.len() && s[..h.len()].eq_ignore_ascii_case(h) {
+            let tail = &s[h.len()..];
+            if tail.is_empty() {
+                return "~".to_string();
+            }
+            if tail.starts_with('\\') || tail.starts_with('/') {
+                return format!("~{}", tail.replace('/', "\\"));
+            }
+        }
+    }
+    if s.is_empty() {
+        raw.into_owned()
+    } else {
+        s.replace('/', "\\")
+    }
+}
+
+/// Compact parent directory path (`%USERPROFILE%\Documents\Work` → `~\Documents\Work`).
+pub fn compact_parent_path(path: &str) -> String {
+    match std::path::Path::new(path).parent() {
+        Some(p) if !p.as_os_str().is_empty() => compact_dir_display(p),
+        _ => path.to_string(),
+    }
+}
+
+fn has_word_boundary_match(name: &str, needle_lower: &[u8]) -> bool {
+    let h = name.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > h.len() {
+        return false;
+    }
+    let end = h.len() - nlen + 1;
+    for i in 0..end {
+        let boundary = if i == 0 {
+            true
+        } else {
+            let prev = h[i - 1];
+            let cur = h[i];
+            matches!(prev, b'_' | b'-' | b' ' | b'.' | b'\\' | b'/')
+                || (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+        };
+        if boundary
+            && h[i..i + nlen]
+                .iter()
+                .zip(needle_lower)
+                .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a file/dir looks like a compiler/bundler build artifact.
+pub fn is_build_artifact(name: &str, path: &str, is_dir: bool) -> bool {
+    if !is_dir {
+        if let Some((_, ext)) = name.rsplit_once('.') {
+            if ext.eq_ignore_ascii_case("d")
+                || ext.eq_ignore_ascii_case("rlib")
+                || ext.eq_ignore_ascii_case("rmeta")
+                || ext.eq_ignore_ascii_case("pdb")
+                || ext.eq_ignore_ascii_case("obj")
+                || ext.eq_ignore_ascii_case("ilk")
+                || ext.eq_ignore_ascii_case("exp")
+                || ext.eq_ignore_ascii_case("o")
+                || ext.eq_ignore_ascii_case("pyc")
+                || ext.eq_ignore_ascii_case("class")
+            {
+                return true;
+            }
+        }
+    }
+    let stem = if is_dir {
+        name
+    } else {
+        name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name)
+    };
+    if let Some((_, tail)) = stem.rsplit_once('-') {
+        if tail.len() >= 12
+            && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+            && tail.bytes().any(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    if let Some((parent, _)) = path.rsplit_once(['\\', '/']) {
+        for seg in parent.split(['\\', '/']) {
+            if seg.eq_ignore_ascii_case("target")
+                || seg.eq_ignore_ascii_case("deps")
+                || seg.eq_ignore_ascii_case("incremental")
+                || seg.eq_ignore_ascii_case(".fingerprint")
+                || seg.eq_ignore_ascii_case("obj")
+                || seg.eq_ignore_ascii_case("node_modules")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Calibrated file score: exact name/stem > prefix > word-boundary > mid-word, with depth & recency.
+pub fn refine_file_score(
+    query: &str,
+    name: &str,
+    path: &str,
+    is_dir: bool,
+    modified: Option<u64>,
+    now_unix: u64,
+) -> f32 {
+    let q = query.trim();
+    if q.is_empty() {
+        return 0.5;
+    }
+    let ql = q.to_ascii_lowercase();
+    let ql_b = ql.as_bytes();
+    let stem = if is_dir {
+        name
+    } else {
+        name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name)
+    };
+    let depth = path.bytes().filter(|&b| b == b'\\' || b == b'/').count();
+    let depth_pen = ((depth.saturating_sub(3)) as f32 * 0.008).min(0.08);
+    let extra = name.len().saturating_sub(q.len());
+    let len_pen = (extra as f32 * 0.001).min(0.04);
+
+    let base = if name.eq_ignore_ascii_case(&ql) || stem.eq_ignore_ascii_case(&ql) {
+        if is_dir { 0.96 } else { 0.95 }
+    } else if starts_ignore_ascii(name, ql_b) {
+        (0.85 - depth_pen - len_pen).max(0.70)
+    } else if has_word_boundary_match(name, ql_b) {
+        (0.76 - depth_pen - len_pen).max(0.60)
+    } else if contains_ignore_ascii(name, ql_b) {
+        (0.66 - depth_pen - len_pen).max(0.50)
+    } else {
+        // Wildcard / regex / stem match from NameIndex
+        (0.72 - depth_pen).max(0.55)
+    };
+
+    let recency = match modified {
+        Some(m) if now_unix >= m => {
+            let age = now_unix - m;
+            if age <= 7 * 86_400 {
+                0.03
+            } else if age <= 30 * 86_400 {
+                0.015
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    };
+    let penalty = if is_build_artifact(name, path, is_dir) {
+        0.25
+    } else {
+        0.0
+    };
+    (base + recency - penalty).clamp(0.05, 0.99)
+}
+
+fn file_hit_with_score(f: katana_index::FileHit, score: f32) -> Hit {
     let mut h = Hit::new(
         format!("file:{}", f.path),
         f.name,
-        parent_label(&f.path),
-        f.score,
+        compact_parent_path(&f.path),
+        score,
         HitKind::File,
     );
     h.size = f.size;
@@ -780,6 +1525,15 @@ fn file_hit(f: katana_index::FileHit) -> Hit {
     h
 }
 
+fn normalize_path_key(path: &str) -> String {
+    let p = path.trim();
+    let p = p.strip_prefix(r"\\?\").unwrap_or(p);
+    let p = p.strip_prefix(r"\??\").unwrap_or(p);
+    p.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
 /// Same path can arrive as a program and as a file. Keep one.
 /// `prefer_file` keeps the file row so `/f` can show date and size.
 fn dedupe_by_path(hits: Vec<Hit>, prefer_file: bool) -> Vec<Hit> {
@@ -787,7 +1541,7 @@ fn dedupe_by_path(hits: Vec<Hit>, prefer_file: bool) -> Vec<Hit> {
     let mut map: std::collections::HashMap<String, Hit> = std::collections::HashMap::new();
     for h in hits {
         let key = launch_path(&h)
-            .map(|p| p.to_ascii_lowercase())
+            .map(|p| normalize_path_key(&p))
             .unwrap_or_else(|| h.id.clone());
         match map.get(&key) {
             None => {
@@ -809,6 +1563,70 @@ fn dedupe_by_path(hits: Vec<Hit>, prefer_file: bool) -> Vec<Hit> {
         }
     }
     order.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+fn app_identity_stem(h: &Hit) -> Option<String> {
+    let p = launch_path(h)?;
+    let path = std::path::Path::new(&p);
+    let ext = path.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("exe") && !ext.eq_ignore_ascii_case("lnk") {
+        return None;
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+/// In Unified search, collapse duplicate `.lnk` + `.exe` app/file hits for the same program.
+fn dedupe_unified_hits(hits: Vec<Hit>) -> Vec<Hit> {
+    let mut app_names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut app_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
+
+    // First pass: keep best App per normalized display name (preferring .lnk / higher score).
+    for h in &hits {
+        if h.kind != HitKind::App {
+            continue;
+        }
+        let name_key = h.title.trim().to_ascii_lowercase();
+        if let Some(stem) = app_identity_stem(h) {
+            app_stems.insert(stem);
+        }
+        app_stems.insert(name_key.clone());
+        if let Some(&idx) = app_names.get(&name_key) {
+            let prev = &out[idx];
+            let cur_lnk = launch_path(h)
+                .map(|p| p.to_ascii_lowercase().ends_with(".lnk"))
+                .unwrap_or(false);
+            let prev_lnk = launch_path(prev)
+                .map(|p| p.to_ascii_lowercase().ends_with(".lnk"))
+                .unwrap_or(false);
+            if (cur_lnk && !prev_lnk && h.score + 0.05 >= prev.score)
+                || (cur_lnk == prev_lnk && h.score > prev.score)
+            {
+                out[idx] = h.clone();
+            }
+        } else {
+            app_names.insert(name_key, out.len());
+            out.push(h.clone());
+        }
+    }
+
+    // Second pass: add non-App hits, dropping File .exe/.lnk duplicates already covered by an App.
+    for h in hits {
+        if h.kind == HitKind::App {
+            continue;
+        }
+        if h.kind == HitKind::File && !h.is_dir {
+            if let Some(stem) = app_identity_stem(&h) {
+                if app_stems.contains(&stem) {
+                    continue;
+                }
+            }
+        }
+        out.push(h);
+    }
+    out
 }
 
 fn app_hit(a: &AppEntry) -> Hit {
@@ -999,6 +1817,7 @@ mod tests {
         let kw = Hit::new("kw:g", "g", "rust crates", 1.0, HitKind::Keyword);
         assert_eq!(row_detail(&kw), "keyword   rust crates");
         assert!(hits.iter().any(|h| h.title == "/[s]hot"));
+        assert!(hits.iter().any(|h| h.title == "/[w]in" && h.id == "cmd:/win"));
         assert!(
             !hits.iter().any(|h| h.id == "cmd:/k" || h.id == "cmd:/f"),
             "home hides /k and /f; type them"
@@ -1014,9 +1833,17 @@ mod tests {
         assert!(blade_footer("/f", false).unwrap().contains("copy path"));
         assert!(blade_footer("/todo", false).unwrap().contains("alt+v"));
         assert!(blade_footer("/clip", false).unwrap().contains("paste"));
+        assert!(blade_footer("/win", false).unwrap().contains("alt+t"));
+        assert!(blade_footer("/pin", false).unwrap().contains("always on top"));
+        assert!(blade_footer("/alpha", false).unwrap().contains("opacity"));
         assert_eq!(parent_query(""), None);
         assert_eq!(parent_query("/clip").as_deref(), Some(""));
         assert_eq!(parent_query("/clip secret").as_deref(), Some("/clip"));
+        assert_eq!(parent_query("/win chrome").as_deref(), Some("/win"));
+        assert_eq!(parent_query("/win").as_deref(), Some(""));
+        assert_eq!(parent_query("/alpha 70").as_deref(), Some("/alpha"));
+        assert_eq!(parent_query("/alpha").as_deref(), Some(""));
+        assert_eq!(parent_query("/pin").as_deref(), Some(""));
         assert_eq!(parent_query("/todo showall").as_deref(), Some("/todo"));
         assert_eq!(parent_query("/f invoice.pdf").as_deref(), Some("/f"));
         assert_eq!(parent_query("/sw").as_deref(), Some(""));
@@ -1110,6 +1937,7 @@ mod tests {
         assert!(todo_list_mode("/todo /0..10") && todo_list_mode("/todo /"));
         assert!(!todo_list_mode("/todo add milk"));
         assert!(list_scroll_mode("/f ") && list_scroll_mode("/clip") && list_scroll_mode("/todo"));
+        assert!(list_scroll_mode("/win") && list_scroll_mode("/w code"));
         assert!(list_scroll_mode("/todo showall") && !list_scroll_mode("/todo add milk"));
         assert!(!list_scroll_mode("") && !list_scroll_mode("/shot"));
         assert_eq!(list_page("/clip"), FILE_PAGE);
@@ -1187,5 +2015,204 @@ mod tests {
         let (_, empty) = e.search("/a", None, None, 16);
         assert!(empty.iter().any(|h| h.kind == HitKind::App));
         assert!(empty.iter().any(|h| h.id == "cmd:/shortcuts-edit" || h.kind == HitKind::Keyword));
+    }
+
+    #[test]
+    fn window_pin_opacity_and_list_hits() {
+        use crate::window_ops::{WinOpError, WindowInfo};
+        let w1 = WindowInfo {
+            hwnd: 101,
+            pid: 10,
+            title: "Visual Studio Code".into(),
+            process_name: "Code.exe".into(),
+            exe_path: r"C:\Apps\Code.exe".into(),
+            is_topmost: true,
+            opacity_pct: 75,
+            layered_supported: true,
+            is_minimized: false,
+        };
+        let w2 = WindowInfo {
+            hwnd: 202,
+            pid: 20,
+            title: "Windows Terminal".into(),
+            process_name: "WindowsTerminal.exe".into(),
+            exe_path: r"C:\Apps\wt.exe".into(),
+            is_topmost: false,
+            opacity_pct: 100,
+            layered_supported: false,
+            is_minimized: true,
+        };
+
+        // /pin hits
+        let no_target = pin_hits_for(None);
+        assert_eq!(no_target[0].id, "win:err");
+        let pin_h = pin_hits_for(Some(Ok(w1.clone())));
+        assert_eq!(pin_h[0].id, "winpin:101");
+        assert!(is_pinned_window_hit(&pin_h[0]));
+        assert!(pin_h[0].title.contains("Unpin"));
+
+        // /alpha presets, percent, delta, reset, invalid, unsupported
+        let presets = opacity_hits_for(Some(Ok(w1.clone())), "");
+        assert_eq!(presets.len(), 5);
+        assert_eq!(presets[0].id, "winalpha:101:100");
+        assert_eq!(presets[4].id, "winalpha:101:30");
+
+        let pct = opacity_hits_for(Some(Ok(w1.clone())), "70");
+        assert_eq!(pct[0].id, "winalpha:101:70");
+
+        let delta = opacity_hits_for(Some(Ok(w1.clone())), "-10");
+        assert_eq!(delta[0].id, "winalpha:101:65");
+
+        let reset = opacity_hits_for(Some(Ok(w1.clone())), "reset");
+        assert_eq!(reset[0].id, "winalpha:101:100");
+
+        let bad = opacity_hits_for(Some(Ok(w1.clone())), "wat");
+        assert_eq!(bad[0].id, "win:err");
+
+        let unsup = opacity_hits_for(Some(Ok(w2.clone())), "50");
+        assert_eq!(unsup[0].id, "win:err");
+        assert!(unsup[0].subtitle.contains(&WinOpError::LayeredUnsupported.user_message()));
+
+        // /win list & filter
+        let all = window_hits_from(&[w1.clone(), w2.clone()], "", 20);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].id, "win:101");
+        assert!(is_pinned_window_hit(&all[0]));
+        assert_eq!(window_opacity_from_subtitle(&all[0].subtitle), Some(75));
+        assert!(!is_pinned_window_hit(&all[1]));
+        assert!(all[1].subtitle.contains("no-alpha"));
+        assert!(all[1].subtitle.contains("minimized"));
+        assert!(!row_detail(&all[0]).starts_with("window "));
+
+        let filtered = window_hits_from(&[w1, w2], "term", 20);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "win:202");
+    }
+
+    #[test]
+    fn ranking_calibration_dedup_and_compact_path() {
+        let now = 1_700_000_000u64;
+        let exact = refine_file_score("invoice", "invoice.pdf", r"C:\Docs\invoice.pdf", false, Some(now), now);
+        let prefix = refine_file_score("inv", "invoice.pdf", r"C:\Docs\invoice.pdf", false, None, now);
+        let wb = refine_file_score("inv", "2026_invoice.pdf", r"C:\Docs\2026_invoice.pdf", false, None, now);
+        let mid = refine_file_score("inv", "reinvest.pdf", r"C:\Docs\reinvest.pdf", false, None, now);
+        let deep = refine_file_score("inv", "reinvest.pdf", r"C:\a\b\c\d\e\f\g\reinvest.pdf", false, None, now);
+        assert!(exact > prefix && prefix > wb && wb > mid && mid > deep, "{exact} {prefix} {wb} {mid} {deep}");
+
+        // App word-boundary (0.88) outranks deep mid-word file (<= 0.66)
+        assert!(0.88 > mid);
+
+        // Dedup collapses duplicate .lnk App + .exe File
+        let app_lnk = Hit::new(r"app:C:\Start\Chrome.lnk", "Chrome", "Application", 0.94, HitKind::App);
+        let app_exe = Hit::new(r"app:C:\Program Files\Chrome\chrome.exe", "Chrome", "Application", 0.94, HitKind::App);
+        let file_exe = Hit::new(r"file:C:\Program Files\Chrome\chrome.exe", "chrome.exe", r"C:\Program Files\Chrome", 0.85, HitKind::File);
+        let deduped = dedupe_unified_hits(dedupe_by_path(vec![app_lnk, app_exe, file_exe], false));
+        assert_eq!(deduped.len(), 1, "{deduped:?}");
+        assert!(deduped[0].id.ends_with(".lnk"));
+
+        assert_eq!(compact_parent_path(r"C:\docs\invoice.pdf"), r"C:\docs");
+    }
+
+    #[test]
+    fn kestrel_project_files_outrank_cargo_build_artifacts() {
+        let mut idx = NameIndex::new();
+        idx.insert_meta("kestrel", r"C:\Users\rajiv\dev\kestrel", None, true, None);
+        idx.insert_meta("kestrel.css", r"C:\Users\rajiv\dev\kestrel\src\kestrel.css", Some(2048), false, None);
+        idx.insert_meta("kestrel.exe", r"C:\Users\rajiv\tools\kestrel.exe", Some(4_000_000), false, None);
+        idx.insert_meta(
+            "kestrel-2d688a5586186466",
+            r"C:\Users\rajiv\dev\kestrel\src-tauri\target\release\.fingerprint\kestrel-2d688a5586186466",
+            None,
+            true,
+            None,
+        );
+        idx.insert_meta(
+            "kestrel-50e0cf66cad81e8a.d",
+            r"C:\Users\rajiv\dev\kestrel\src-tauri\target\release\deps\kestrel-50e0cf66cad81e8a.d",
+            Some(512),
+            false,
+            None,
+        );
+        idx.insert_meta(
+            "kestrel-50e0cf66cad81e8a.exe",
+            r"C:\Users\rajiv\dev\kestrel\src-tauri\target\release\deps\kestrel-50e0cf66cad81e8a.exe",
+            Some(4_000_000),
+            false,
+            None,
+        );
+        idx.insert_meta(
+            "kestrel-30q9f2pjcyev9.rlib",
+            r"C:\Users\rajiv\dev\kestrel\target\debug\deps\kestrel-30q9f2pjcyev9.rlib",
+            Some(100_000),
+            false,
+            None,
+        );
+
+        let e = Engine::new(Vec::new(), idx);
+        let (_, hits) = e.search("/f kestrel", None, None, 16);
+        let top3: Vec<&str> = hits.iter().take(3).map(|h| h.title.as_str()).collect();
+        assert_eq!(top3[0], "kestrel", "project folder should be #1: {hits:?}");
+        assert!(top3.contains(&"kestrel.css"), "top3={top3:?}");
+        assert!(top3.contains(&"kestrel.exe"), "top3={top3:?}");
+        for h in &hits[3..] {
+            assert!(
+                h.title.contains('-'),
+                "build artifacts should sink below real files: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn browse_query_parsing_listing_and_parent_steps() {
+        let (dir, flt) = parse_browse_query(r"/f C:\Users\rajiv\Downloads\inv").unwrap();
+        assert_eq!(dir, std::path::PathBuf::from(r"C:\Users\rajiv\Downloads\"));
+        assert_eq!(flt, "inv");
+        assert!(parse_browse_query("/f invoice.pdf").is_none());
+
+        assert_eq!(
+            parent_query(r"/f C:\a\b\inv").as_deref(),
+            Some(r"/f C:\a\b\")
+        );
+        assert_eq!(
+            parent_query(r"/f C:\a\b\").as_deref(),
+            Some(r"/f C:\a\")
+        );
+        assert_eq!(
+            parent_query(r"/f C:\a\").as_deref(),
+            Some(r"/f C:\")
+        );
+        assert_eq!(parent_query(r"/f C:\").as_deref(), Some("/f"));
+        assert_eq!(parent_query("/f").as_deref(), Some(""));
+
+        let root = std::env::temp_dir().join(format!(
+            "katana-browse-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = root.join("AlphaDir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join("zebra.txt"), b"hi").unwrap();
+        std::fs::write(root.join("beta_report.pdf"), b"pdf").unwrap();
+
+        let mut e = eng();
+        e.ensure_browse_dir(&root);
+        let q = browse_query_for_dir(&root);
+        let (_, all) = e.search(&q, None, None, 64);
+        assert_eq!(all[0].id, "dir:..");
+        assert!(all[1].is_dir && all[1].title == "AlphaDir", "folders before files: {all:?}");
+        assert_eq!(all[2].title, "beta_report.pdf");
+        assert_eq!(all[3].title, "zebra.txt");
+
+        let mut sorted = all.clone();
+        sort_file_hits(&mut sorted, FileSort::Name, true);
+        assert_eq!(sorted[0].id, "dir:..", ".. stays pinned at index 0");
+
+        let (_, flt_hits) = e.search(&format!("{q}rep"), None, None, 64);
+        assert_eq!(flt_hits.len(), 1);
+        assert_eq!(flt_hits[0].title, "beta_report.pdf");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

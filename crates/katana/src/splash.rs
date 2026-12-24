@@ -1,9 +1,8 @@
-//! 3s branded splash on GUI start.
+//! Non-blocking branded splash on GUI start (auto-dismissed via WM_TIMER).
 
 #![cfg(windows)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -14,11 +13,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx, GetClientRect,
-    GetSystemMetrics, LoadCursorW, PeekMessageW, RegisterClassW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, IDC_ARROW, MSG,
-    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, DI_NORMAL,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx,
+    GetClientRect, GetSystemMetrics, KillTimer, LoadCursorW, PeekMessageW, RegisterClassW,
+    SetTimer, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, DI_NORMAL,
+    HICON, IDC_ARROW, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 const W: i32 = 360;
@@ -27,6 +27,7 @@ const BG: u32 = 0x0014_1416;
 const TEXT: u32 = 0x00F4_F4F5;
 const MUTED: u32 = 0x00A1_A1AA;
 const ACCENT: u32 = 0x0024_A5F5;
+const TIMER_SPLASH: usize = 1;
 
 static DISMISSED: AtomicBool = AtomicBool::new(false);
 static ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -99,12 +100,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_TIMER if w.0 == TIMER_SPLASH => {
+            let _ = KillTimer(hwnd, TIMER_SPLASH);
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_KEYDOWN => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_SPLASH);
             DISMISSED.store(true, Ordering::SeqCst);
+            let old = ICON.swap(0, Ordering::SeqCst);
+            if old != 0 {
+                let _ = DestroyIcon(HICON(old as *mut _));
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
@@ -113,7 +124,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 
 pub struct Splash {
     hwnd: HWND,
-    start: Instant,
 }
 
 impl Splash {
@@ -121,7 +131,10 @@ impl Splash {
         DISMISSED.store(false, Ordering::SeqCst);
         unsafe {
             let icon = crate::ui::load_app_icon_size(72, 72);
-            ICON.store(icon.0 as isize, Ordering::SeqCst);
+            let prev = ICON.swap(icon.0 as isize, Ordering::SeqCst);
+            if prev != 0 {
+                let _ = DestroyIcon(HICON(prev as *mut _));
+            }
             let hinst = GetModuleHandleW(None).ok()?;
             let class = w!("KatanaSplash");
             let wc = WNDCLASSW {
@@ -136,7 +149,7 @@ impl Splash {
             RegisterClassW(&wc);
             let sw = GetSystemMetrics(SM_CXSCREEN);
             let sh = GetSystemMetrics(SM_CYSCREEN);
-            let hwnd = CreateWindowExW(
+            let hwnd = match CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
                 w!("Katana"),
@@ -149,47 +162,48 @@ impl Splash {
                 None,
                 hinst,
                 None,
-            )
-            .ok()?;
+            ) {
+                Ok(h) => h,
+                Err(_) => {
+                    let old = ICON.swap(0, Ordering::SeqCst);
+                    if old != 0 {
+                        let _ = DestroyIcon(HICON(old as *mut _));
+                    }
+                    return None;
+                }
+            };
             let rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, 20, 20);
             let _ = SetWindowRgn(hwnd, rgn, true);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            pump(Duration::from_millis(16));
-            Some(Self {
-                hwnd,
-                start: Instant::now(),
-            })
+            let _ = SetTimer(hwnd, TIMER_SPLASH, SPLASH_MS as u32, None);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            pump_pending();
+            Some(Self { hwnd })
         }
     }
 
-    /// Stay visible until `SPLASH_MS` from show (or click / key).
+    #[allow(dead_code)]
+    pub fn start() -> Option<Self> {
+        Self::show()
+    }
+
+    /// Non-blocking handoff: lets the main message loop dismiss the splash on `WM_TIMER`.
     pub fn finish(self) {
-        let leftover = Duration::from_millis(SPLASH_MS).saturating_sub(self.start.elapsed());
-        pump(leftover);
-        unsafe {
-            if !DISMISSED.load(Ordering::SeqCst) {
-                let _ = DestroyWindow(self.hwnd);
-                pump(Duration::from_millis(16));
-            }
-        }
+        let _ = self.hwnd;
+        pump_pending();
     }
 }
 
-fn pump(budget: Duration) {
-    let deadline = Instant::now() + budget;
+fn pump_pending() {
     let mut msg = MSG::default();
-    while Instant::now() < deadline && !DISMISSED.load(Ordering::SeqCst) {
-        unsafe {
-            if PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == 0x0012 {
-                    break;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            } else {
-                std::thread::sleep(Duration::from_millis(12));
+    unsafe {
+        while !DISMISSED.load(Ordering::SeqCst)
+            && PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool()
+        {
+            if msg.message == 0x0012 {
+                break;
             }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
@@ -197,9 +211,9 @@ fn pump(budget: Duration) {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn splash_duration_constant_is_3000() {
-        assert_eq!(super::SPLASH_MS, 3000);
+    fn splash_duration_is_non_blocking_timer() {
+        assert!((500..=2000).contains(&super::SPLASH_MS));
     }
 }
 
-pub const SPLASH_MS: u64 = 3000;
+pub const SPLASH_MS: u64 = 1500;

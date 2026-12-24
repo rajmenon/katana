@@ -6,12 +6,14 @@ mod capture;
 mod cli;
 mod editors;
 mod exec;
+mod icons;
 mod keepawake;
 mod launcher;
 mod persist;
 mod search;
 mod splash;
 mod ui;
+mod window_ops;
 
 use std::env;
 use std::time::Duration;
@@ -103,6 +105,15 @@ mod tests {
             ("/keywords", |r| matches!(r, Route::Launch { .. })),
             ("/keywords edit", |r| matches!(r, Route::EditKeywords)),
             ("/todos", |r| matches!(r, Route::EditTodos)),
+            ("/pin", |r| matches!(r, Route::Pin)),
+            ("/top", |r| matches!(r, Route::Pin)),
+            ("/aot", |r| matches!(r, Route::Pin)),
+            ("/alpha", |r| matches!(r, Route::Opacity { arg } if arg.is_empty())),
+            ("/alpha 70", |r| matches!(r, Route::Opacity { arg } if arg == "70")),
+            ("/opacity", |r| matches!(r, Route::Opacity { .. })),
+            ("/op", |r| matches!(r, Route::Opacity { .. })),
+            ("/win", |r| matches!(r, Route::Windows { .. })),
+            ("/w", |r| matches!(r, Route::Windows { .. })),
         ];
         for (input, pred) in cases {
             let r = e.route_str(input);

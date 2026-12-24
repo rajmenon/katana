@@ -13,7 +13,10 @@ pub use keyword::{
     KeywordComplete, ResolvedAction,
 };
 pub use query::{route, parse_shot_rest, Query, Route, ShotMode};
-pub use rank::{fuzzy_score, merge_hits, score_hit, FuzzyEngine, Hit, HitKind, PreparedQuery};
+pub use rank::{
+    fuzzy_score, merge_hits, score_hit, score_hit_with_fuzzy, with_fuzzy_engine, FuzzyEngine, Hit,
+    HitKind, PreparedQuery,
+};
 pub use tokens::{expand_tokens, sanitize_url_arg};
 
 /// First `/verb` of a palette query, without the slash. `"/todo showall"` → `Some("todo")`.
