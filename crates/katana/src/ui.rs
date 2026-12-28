@@ -64,7 +64,8 @@ mod win {
         PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
         CS_VREDRAW,
-        HWND_TOPMOST, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_STRING, MSG, PM_REMOVE,
+        HWND_TOPMOST, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+        MSG, PM_REMOVE,
         SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
         SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
         SW_SHOW, SW_SHOWNOACTIVATE,
@@ -95,8 +96,6 @@ mod win {
     const WM_SHELL_DONE: u32 = 0x8003;
     const MENU_SHOW: usize = 1001;
     const MENU_QUIT: usize = 1002;
-    const MENU_KW: usize = 1003;
-    const MENU_TODO: usize = 1004;
     const MENU_SET: usize = 1005;
     const MENU_SHOTS: usize = 1006;
     const MENU_AWAKE: usize = 1007;
@@ -104,10 +103,8 @@ mod win {
     const MENU_RECS: usize = 1009;
     const MENU_WIN: usize = 1010;
     const MENU_WIN_RESET: usize = 1011;
-    const MENU_POMO: usize = 1012;
     const MENU_TIMER: usize = 1013;
     const MENU_ZOOM: usize = 1014;
-    const MENU_LOUPE: usize = 1015;
     const MENU_ZOOM_STOP: usize = 1016;
     const MENU_CLOCK_PAUSE: usize = 1017;
     const MENU_CLOCK_STOP: usize = 1018;
@@ -948,8 +945,6 @@ mod win {
             WM_COMMAND => {
                 match w.0 & 0xFFFF {
                     MENU_SHOW => show(hwnd),
-                    MENU_KW => crate::editors::open_studio("shortcuts"),
-                    MENU_TODO => crate::editors::open_studio("todos"),
                     MENU_SET => crate::editors::open_studio("settings"),
                     MENU_SHOTS => open_shot_folder(),
                     MENU_AWAKE => toggle_awake_ui(hwnd),
@@ -964,16 +959,8 @@ mod win {
                     }
                     MENU_REC_STOP => crate::record::request_stop(),
                     MENU_RECS => open_rec_folder(),
-                    MENU_POMO => show_blade(hwnd, "/pomo"),
-                    MENU_TIMER => show_blade(hwnd, "/timer "),
-                    MENU_ZOOM => {
-                        hide(hwnd);
-                        crate::zoom::toggle_screen_zoom(crate::zoom::DEFAULT_SCREEN_ZOOM);
-                    }
-                    MENU_LOUPE => {
-                        hide(hwnd);
-                        crate::zoom::toggle_loupe(crate::zoom::DEFAULT_LOUPE_ZOOM);
-                    }
+                    MENU_TIMER => show_blade(hwnd, "/timer"),
+                    MENU_ZOOM => show_blade(hwnd, "/zoom"),
                     MENU_ZOOM_STOP => crate::zoom::stop_all(),
                     MENU_CLOCK_PAUSE => {
                         if crate::timer::pomo_snapshot().is_some() {
@@ -2066,12 +2053,7 @@ mod win {
             WM_RBUTTONUP => {
                 let main = MAIN_HWND.load(Ordering::SeqCst);
                 if main != 0 {
-                    let q = if crate::timer::pomo_snapshot().is_some() {
-                        "/pomo"
-                    } else {
-                        "/timer"
-                    };
-                    show_blade(HWND(main as *mut _), q);
+                    show_blade(HWND(main as *mut _), "/timer");
                 }
                 LRESULT(0)
             }
@@ -3180,21 +3162,6 @@ mod win {
             if crate::record::is_recording() {
                 let _ = AppendMenuW(menu, MF_STRING, MENU_REC_STOP, w!("Stop recording"));
             }
-            let _ = AppendMenuW(menu, MF_STRING, MENU_WIN, w!("Windows (pin / opacity)…"));
-            let modified = crate::window_ops::modified_count();
-            if modified > 0 {
-                let label: Vec<u16> = format!(
-                    "Reset pinned && transparent windows ({modified})\0"
-                )
-                .encode_utf16()
-                .collect();
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    MENU_WIN_RESET,
-                    windows::core::PCWSTR(label.as_ptr()),
-                );
-            }
             if crate::zoom::is_active() {
                 let _ = AppendMenuW(menu, MF_STRING, MENU_ZOOM_STOP, w!("Stop zoom / loupe"));
             }
@@ -3217,15 +3184,29 @@ mod win {
                 );
                 let _ = AppendMenuW(menu, MF_STRING, MENU_CLOCK_STOP, w!("Stop clock"));
             }
-            let _ = AppendMenuW(menu, MF_STRING, MENU_POMO, w!("Pomodoro…\tWin+Alt+P"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TIMER, w!("Countdown timer…"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_ZOOM, w!("Screen zoom\tCtrl+Alt+1"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_LOUPE, w!("Cursor loupe\tCtrl+Alt+2"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_KW, w!("Edit shortcuts…"));
-            let _ = AppendMenuW(menu, MF_STRING, MENU_TODO, w!("Edit todos…"));
+            let modified = crate::window_ops::modified_count();
+            if modified > 0 {
+                let label: Vec<u16> = format!(
+                    "Reset pinned && transparent windows ({modified})\0"
+                )
+                .encode_utf16()
+                .collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_WIN_RESET,
+                    windows::core::PCWSTR(label.as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_WIN, w!("Windows (pin / opacity)…"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TIMER, w!("Timer / Pomodoro…\tWin+Alt+P"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ZOOM, w!("Zoom / Loupe…\tCtrl+Alt+1"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_SET, w!("Settings…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SHOTS, w!("Open screenshots folder"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_RECS, w!("Open recordings folder"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

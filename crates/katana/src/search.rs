@@ -353,7 +353,11 @@ impl Engine {
             )],
             Route::Rec { action } => rec_hits(*action),
             Route::Pomo { rest } => pomo_hits_for(crate::timer::pomo_snapshot(), rest),
-            Route::Timer { rest } => timer_hits_for(crate::timer::timer_snapshot(), rest),
+            Route::Timer { rest } => timer_hits_for(
+                crate::timer::pomo_snapshot(),
+                crate::timer::timer_snapshot(),
+                rest,
+            ),
             Route::Zoom { rest } => zoom_hits_for(crate::zoom::is_active(), rest),
             Route::Shot { mode } => {
                 let title = match mode {
@@ -775,8 +779,19 @@ fn pomo_hits_for(snap: Option<crate::timer::PomoSnapshot>, rest: &str) -> Vec<Hi
     hits
 }
 
-fn timer_hits_for(snap: Option<crate::timer::TimerSnapshot>, rest: &str) -> Vec<Hit> {
+fn timer_hits_for(
+    pomo: Option<crate::timer::PomoSnapshot>,
+    snap: Option<crate::timer::TimerSnapshot>,
+    rest: &str,
+) -> Vec<Hit> {
     let r = rest.trim();
+    let rl = r.to_ascii_lowercase();
+    if matches!(rl.as_str(), "pomo" | "pomodoro" | "p") {
+        return pomo_hits_for(pomo, "");
+    }
+    if r.contains('/') && crate::timer::parse_pomo_custom(r).is_some() {
+        return pomo_hits_for(pomo, r);
+    }
     if let Some((secs, label)) = crate::timer::parse_timer_args(r) {
         let dur = crate::timer::format_mmss(secs);
         let title = if label.is_empty() {
@@ -792,49 +807,156 @@ fn timer_hits_for(snap: Option<crate::timer::TimerSnapshot>, rest: &str) -> Vec<
             HitKind::Keyword,
         )];
     }
-    let rl = r.to_ascii_lowercase();
+    if matches!(rl.as_str(), "skip" | "reset") {
+        return pomo_hits_for(pomo, &rl);
+    }
     let mut hits = Vec::new();
-    if let Some(t) = snap {
+    if let Some(p) = &pomo {
+        let state = if p.paused { "PAUSED" } else { "RUNNING" };
+        let verb = if p.paused { "Resume" } else { "Pause" };
+        hits.push(Hit::new(
+            "pomo:toggle",
+            format!(
+                "{verb} {}  {}  (#{})",
+                p.phase.label(),
+                crate::timer::format_mmss(p.remaining_secs),
+                p.completed
+            ),
+            format!(
+                "{state}  ·  cycle {}/{}  ·  {} completed",
+                p.completed % p.cycles,
+                p.cycles,
+                p.completed
+            ),
+            1.0,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new(
+            "pomo:skip",
+            "Skip Pomodoro phase",
+            "jump to next focus or break",
+            0.97,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new(
+            "pomo:reset",
+            "Reset Pomodoro counter",
+            "sets completed #0",
+            0.95,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new(
+            "pomo:stop",
+            "Stop Pomodoro",
+            "hide floating counter",
+            0.93,
+            HitKind::Keyword,
+        ));
+    }
+    if let Some(t) = &snap {
         let verb = if t.paused { "Resume" } else { "Pause" };
-        let name = if t.label.is_empty() { "Timer".into() } else { t.label.clone() };
+        let name = if t.label.is_empty() {
+            "Timer".into()
+        } else {
+            t.label.clone()
+        };
         hits.push(Hit::new(
             "timer:toggle",
-            format!("{verb} {name}  {}", crate::timer::format_mmss(t.remaining_secs)),
+            format!(
+                "{verb} {name}  {}",
+                crate::timer::format_mmss(t.remaining_secs)
+            ),
             if t.paused { "PAUSED" } else { "RUNNING" },
             1.0,
             HitKind::Keyword,
         ));
-        hits.push(Hit::new("timer:add:60", "+1 minute", "extend countdown", 0.96, HitKind::Keyword));
-        hits.push(Hit::new("timer:add:300", "+5 minutes", "extend countdown", 0.95, HitKind::Keyword));
-        hits.push(Hit::new("timer:stop", "Stop timer", "cancel countdown", 0.94, HitKind::Keyword));
+        hits.push(Hit::new(
+            "timer:add:60",
+            "+1 minute",
+            "extend countdown",
+            0.96,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new(
+            "timer:add:300",
+            "+5 minutes",
+            "extend countdown",
+            0.95,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new(
+            "timer:stop",
+            "Stop timer",
+            "cancel countdown",
+            0.94,
+            HitKind::Keyword,
+        ));
     }
     if rl == "stop" || rl == "off" || rl == "cancel" {
-        hits.retain(|h| h.id == "timer:stop");
+        hits.retain(|h| h.id == "timer:stop" || h.id == "pomo:stop");
         if hits.is_empty() {
-            hits.push(Hit::new("timer:err", "No active timer", "example: /timer 5m tea", 1.0, HitKind::Keyword));
+            hits.push(Hit::new(
+                "timer:err",
+                "No active timer or Pomodoro",
+                "example: /timer 5m tea or /timer 25/5",
+                1.0,
+                HitKind::Keyword,
+            ));
         }
         return hits;
     }
     if rl == "pause" || rl == "resume" || rl == "toggle" {
-        hits.retain(|h| h.id == "timer:toggle");
+        hits.retain(|h| h.id == "timer:toggle" || h.id == "pomo:toggle");
         if hits.is_empty() {
-            hits.push(Hit::new("timer:err", "No active timer", "example: /timer 5m tea", 1.0, HitKind::Keyword));
+            hits.push(Hit::new(
+                "timer:err",
+                "No active timer or Pomodoro",
+                "example: /timer 5m tea or /timer 25/5",
+                1.0,
+                HitKind::Keyword,
+            ));
         }
         return hits;
     }
     if !r.is_empty() {
         return vec![Hit::new(
             "timer:err",
-            "Usage: /timer 5m [label]",
-            "Examples: /timer 90s  ·  /timer 1h30m deploy  ·  /timer 2:30",
+            "Usage: /timer 5m [label] | 25/5",
+            "Examples: /timer 90s  ·  /timer 1h30m deploy  ·  /timer 50/10",
             1.0,
             HitKind::Keyword,
         )];
     }
-    for (secs, label) in [(60u64, "1 min"), (300, "5 min"), (600, "10 min"), (900, "15 min"), (1800, "30 min")] {
+    let cfg = crate::timer::default_pomo_config();
+    hits.push(Hit::new(
+        format!("pomo:start:{}/{}", cfg.work_mins, cfg.short_mins),
+        format!("Pomodoro  {} / {} min", cfg.work_mins, cfg.short_mins),
+        format!(
+            "{} cycles before {}m long break  ·  Win+Alt+P",
+            cfg.cycles, cfg.long_mins
+        ),
+        0.90,
+        HitKind::Keyword,
+    ));
+    let deep_id = "pomo:start:50/10";
+    if !hits.iter().any(|h| h.id == deep_id) {
+        hits.push(Hit::new(
+            deep_id,
+            "Pomodoro  50 / 10 min",
+            "deep work focus cycle",
+            0.88,
+            HitKind::Keyword,
+        ));
+    }
+    for (secs, label) in [
+        (300u64, "5 min"),
+        (600, "10 min"),
+        (900, "15 min"),
+        (1800, "30 min"),
+    ] {
         hits.push(Hit::new(
             format!("timer:start:{secs}:"),
-            format!("Start {label} timer"),
+            format!("Timer  {label}"),
             "or type /timer 5m tea",
             0.85,
             HitKind::Keyword,
@@ -926,12 +1048,29 @@ fn zoom_hits_for(active: bool, rest: &str) -> Vec<Hit> {
 
 fn slash_command_hits(raw: &str) -> Vec<Hit> {
     let mut all = command_hits();
+    let awake_on = crate::keepawake::is_on();
+    all.push(Hit {
+        id: "cmd:/awake".into(),
+        title: if awake_on {
+            "/awake  ● ON".to_string()
+        } else {
+            "/awake".to_string()
+        },
+        subtitle: if awake_on {
+            "ON  ·  screen stays awake".into()
+        } else {
+            "Keep screen awake".into()
+        },
+        score: 1.0,
+        kind: HitKind::Keyword,
+        size: None,
+        type_name: None,
+        is_dir: false,
+        modified: None,
+    });
     for (cmd, sub, kind) in [
         ("/f", "Files & folder browser", HitKind::File),
         ("/k", "Launch apps, shortcuts & commands", HitKind::Keyword),
-        ("/pin", "Toggle window Always-on-Top", HitKind::Window),
-        ("/alpha", "Adjust window opacity", HitKind::Window),
-        ("/loupe", "Cursor pixel loupe & color picker", HitKind::Keyword),
     ] {
         all.push(Hit {
             id: format!("cmd:{cmd}"),
@@ -994,27 +1133,15 @@ fn command_hits() -> Vec<Hit> {
         ("/shot", Some('s'), "Region, window, or page", HitKind::Shot),
         ("/rec", Some('r'), "Screen or region video", HitKind::Keyword),
         ("/win", Some('w'), "Pin on top & opacity", HitKind::Window),
-        ("/pomo", Some('p'), "Pomodoro focus counter", HitKind::Keyword),
-        ("/timer", None, "Countdown timer", HitKind::Keyword),
+        ("/timer", None, "Countdown timer & Pomodoro", HitKind::Keyword),
         ("/zoom", Some('z'), "Screen zoom, draw & loupe", HitKind::Keyword),
-        ("/awake", None, "Keep screen awake", HitKind::Keyword),
-        ("/settings", None, "Shortcuts, todos, hotkeys", HitKind::Keyword),
+        ("/settings", None, "Shortcuts, todos, settings", HitKind::Keyword),
     ]
     .into_iter()
     .map(|(cmd, letter, subtitle, kind)| {
-        let on = cmd == "/awake" && crate::keepawake::is_on();
-        let title = if on {
-            "/awake  ● ON".to_string()
-        } else {
-            match letter {
-                Some(l) => mark_shortcut(cmd, l),
-                None => cmd.to_string(),
-            }
-        };
-        let subtitle = if on {
-            "ON  ·  screen stays awake"
-        } else {
-            subtitle
+        let title = match letter {
+            Some(l) => mark_shortcut(cmd, l),
+            None => cmd.to_string(),
         };
         Hit {
             id: format!("cmd:{cmd}"),
@@ -1075,6 +1202,13 @@ pub fn is_file_blade(q: &str) -> bool {
 
 pub fn is_win_blade(q: &str) -> bool {
     matches!(katana_core::slash_verb(q), Some("win" | "windows" | "w"))
+}
+
+pub fn is_timer_blade(q: &str) -> bool {
+    matches!(
+        katana_core::slash_verb(q),
+        Some("timer" | "tm" | "countdown" | "pomo" | "pomodoro" | "p")
+    )
 }
 
 pub fn is_pinned_window_hit(h: &Hit) -> bool {
@@ -1307,6 +1441,7 @@ pub fn list_scroll_mode(q: &str) -> bool {
         || is_clip_blade(q)
         || todo_list_mode(q)
         || is_win_blade(q)
+        || is_timer_blade(q)
 }
 
 /// Visible page size for scrollable lists (matches overlay MAX_ROWS / FILE_PAGE).
@@ -1729,7 +1864,7 @@ pub fn blade_footer(q: &str, composing: bool) -> Option<&'static str> {
             Some("↵ start/action    /pomo 50/10    win+alt+p toggle    esc back")
         }
         Some("timer" | "tm" | "countdown") => {
-            Some("↵ start/action    /timer 5m tea    esc back")
+            Some("↵ start/action    /timer 5m tea | 25/5    win+alt+p pomo    esc back")
         }
         Some("zoom" | "z" | "mag" | "loupe") => {
             Some("↵ launch    ctrl+alt+1 zoom    ctrl+alt+2 loupe    esc back")
@@ -2226,10 +2361,11 @@ mod tests {
         assert_eq!(row_detail(clip), "Clipboard history");
         let shot = hits.iter().find(|h| h.id == "cmd:/shot").unwrap();
         assert_eq!(row_detail(shot), "Region, window, or page");
-        let awake = hits.iter().find(|h| h.id == "cmd:/awake").unwrap();
-        assert!(!row_detail(awake).to_ascii_lowercase().contains("keyword"));
+        assert_eq!(hits.len(), 8, "home stays compact at 8 rows: {hits:?}");
+        assert!(hits.iter().any(|h| h.id == "cmd:/timer"));
+        assert!(hits.iter().any(|h| h.id == "cmd:/zoom"));
         let settings = hits.iter().find(|h| h.id == "cmd:/settings").unwrap();
-        assert_eq!(row_detail(settings), "Shortcuts, todos, hotkeys");
+        assert_eq!(row_detail(settings), "Shortcuts, todos, settings");
         let kw = Hit::new("kw:g", "g", "rust crates", 1.0, HitKind::Keyword);
         assert_eq!(row_detail(&kw), "keyword   rust crates");
         assert!(hits.iter().any(|h| h.title == "/[s]hot"));
@@ -2672,10 +2808,13 @@ mod tests {
         let custom = pomo_hits_for(None, "50/10");
         assert_eq!(custom[0].id, "pomo:start:50/10");
 
-        let th = timer_hits_for(None, "5m tea");
+        let th = timer_hits_for(None, None, "5m tea");
         assert_eq!(th[0].id, "timer:start:300:tea");
-        assert_eq!(timer_hits_for(None, "").len(), 5);
-        assert_eq!(timer_hits_for(None, "nope")[0].id, "timer:err");
+        let t_menu = timer_hits_for(None, None, "");
+        assert!(t_menu.iter().any(|h| h.id.starts_with("pomo:start:")));
+        assert!(t_menu.iter().any(|h| h.id == "timer:start:300:"));
+        assert_eq!(timer_hits_for(None, None, "50/10")[0].id, "pomo:start:50/10");
+        assert_eq!(timer_hits_for(None, None, "nope")[0].id, "timer:err");
 
         let zh = zoom_hits_for(false, "");
         assert_eq!(zh[0].id, "zoom:screen:2");
@@ -2710,22 +2849,28 @@ mod tests {
             all.iter().all(|h| h.id.starts_with("cmd:/")),
             "bare / must show only commands, never history: {all:?}"
         );
-        assert!(all.iter().any(|h| h.id == "cmd:/pomo"));
+        assert_eq!(all.len(), 11, "slash menu shows 11 distinct commands: {all:?}");
         assert!(all.iter().any(|h| h.id == "cmd:/timer"));
         assert!(all.iter().any(|h| h.id == "cmd:/zoom"));
-        assert!(all.iter().any(|h| h.id == "cmd:/loupe"));
+        assert!(all.iter().any(|h| h.id == "cmd:/awake"));
+        assert!(all.iter().any(|h| h.id == "cmd:/f"));
+        assert!(all.iter().any(|h| h.id == "cmd:/k"));
+        assert!(
+            !all.iter().any(|h| matches!(h.id.as_str(), "cmd:/pomo" | "cmd:/pin" | "cmd:/alpha" | "cmd:/loupe")),
+            "redundant sub-commands stay as typed aliases only: {all:?}"
+        );
         assert!(e.completion("/").is_none());
         assert!(e.completion("/po").is_none());
 
         let (_, po) = e.search("/po", None, None, 20);
-        assert!(po.iter().any(|h| h.id == "cmd:/pomo"), "{po:?}");
+        assert!(po.iter().any(|h| h.id == "cmd:/timer"), "{po:?}");
         assert!(
             po.iter().all(|h| h.id.starts_with("cmd:/")),
             "/po must not show policy.pdf recent: {po:?}"
         );
 
         let (_, lo) = e.search("/lo", None, None, 20);
-        assert!(lo.iter().any(|h| h.id == "cmd:/loupe"), "{lo:?}");
+        assert!(lo.iter().any(|h| h.id == "cmd:/zoom"), "{lo:?}");
         assert!(lo.iter().all(|h| h.id.starts_with("cmd:/")));
 
         let (_, ti) = e.search("/ti", None, None, 20);

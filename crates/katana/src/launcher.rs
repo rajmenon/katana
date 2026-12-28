@@ -960,10 +960,15 @@ impl Launcher {
                 keep_open: false,
             });
         }
+        let keep_blade = if self.query.trim_start().starts_with("/t") {
+            "/timer"
+        } else {
+            "/pomo"
+        };
         match hit.id.as_str() {
             "pomo:toggle" => {
                 let snap = crate::timer::pomo_toggle_pause();
-                self.update_query("/pomo");
+                self.update_query(keep_blade);
                 let title = if snap.paused {
                     "Pomodoro paused"
                 } else {
@@ -984,7 +989,7 @@ impl Launcher {
             }
             "pomo:skip" => {
                 let ev = crate::timer::pomo_skip().ok_or("no active Pomodoro")?;
-                self.update_query("/pomo");
+                self.update_query(keep_blade);
                 Ok(Outcome::ClockChanged {
                     toast: Some((ev.title, ev.body)),
                     keep_open: true,
@@ -992,7 +997,7 @@ impl Launcher {
             }
             "pomo:reset" => {
                 let snap = crate::timer::pomo_reset().ok_or("no active Pomodoro")?;
-                self.update_query("/pomo");
+                self.update_query(keep_blade);
                 Ok(Outcome::ClockChanged {
                     toast: Some((
                         "Pomodoro reset".into(),
@@ -1003,7 +1008,7 @@ impl Launcher {
             }
             "pomo:stop" => {
                 crate::timer::pomo_stop();
-                self.update_query("/pomo");
+                self.update_query(keep_blade);
                 Ok(Outcome::ClockChanged {
                     toast: Some(("Pomodoro stopped".into(), "Counter cleared".into())),
                     keep_open: false,
@@ -2341,7 +2346,8 @@ mod tests {
         let mut l = launch();
         let start = crate::keepawake::is_on();
         match l.execute_query("/awake").unwrap() {
-            Outcome::Listed(hits) => {
+            Outcome::Listed(_) => {
+                let hits = l.set_query("/");
                 assert!(
                     hits.iter().any(|h| h.id == "cmd:/awake"),
                     "{:?}",
