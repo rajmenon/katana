@@ -133,14 +133,15 @@ mod win {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, ReleaseCapture, SetCapture,
+        GetAsyncKeyState, GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture,
+        UnregisterHotKey, MOD_NOREPEAT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, KillTimer, LoadCursorW,
         RegisterClassW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
         SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_TOPMOST, IDC_ARROW, IDC_CROSS,
         LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOW, SW_SHOWNOACTIVATE,
-        WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WDA_EXCLUDEFROMCAPTURE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
         WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
@@ -150,6 +151,9 @@ mod win {
 
     const TIMER_LIVE: usize = 1;
     const TIMER_LOUPE: usize = 2;
+    const HOT_ZOOM_ESC: i32 = 9001;
+    const HOT_LOUPE_ESC: i32 = 9002;
+    const VK_ESCAPE_U32: u32 = 0x1B;
     const LOUPE_IMG: i32 = 260;
     const LOUPE_BAR: i32 = 26;
     const LOUPE_W: i32 = LOUPE_IMG;
@@ -210,6 +214,7 @@ mod win {
         last_x: i32,
         last_y: i32,
         colorref: u32,
+        esc_hk: bool,
     }
 
     thread_local! {
@@ -404,6 +409,7 @@ mod win {
                 return;
             };
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = RegisterHotKey(hwnd, HOT_ZOOM_ESC, MOD_NOREPEAT, VK_ESCAPE_U32);
             ZOOM_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             if live {
                 let _ = SetTimer(hwnd, TIMER_LIVE, 33, None);
@@ -427,6 +433,7 @@ mod win {
                     last_x: pt.x,
                     last_y: pt.y,
                     colorref: 0,
+                    esc_hk: false,
                 });
             });
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -467,6 +474,12 @@ mod win {
             };
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 250, LWA_ALPHA);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let esc_hk = RegisterHotKey(hwnd, HOT_LOUPE_ESC, MOD_NOREPEAT, VK_ESCAPE_U32).is_ok();
+            LOUPE_STATE.with(|c| {
+                if let Some(st) = c.borrow_mut().as_mut() {
+                    st.esc_hk = esc_hk;
+                }
+            });
             LOUPE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             let _ = SetTimer(hwnd, TIMER_LOUPE, 33, None);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -750,6 +763,12 @@ mod win {
                 let _ = InvalidateRect(hwnd, None, false);
                 LRESULT(0)
             }
+            WM_HOTKEY => {
+                if w.0 as i32 == HOT_ZOOM_ESC {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_KEYDOWN => {
                 let vk = w.0 as u16;
                 let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
@@ -875,6 +894,7 @@ mod win {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOT_ZOOM_ESC);
                 let _ = KillTimer(hwnd, TIMER_LIVE);
                 let _ = ReleaseCapture();
                 ZOOM_HWND.store(0, Ordering::SeqCst);
@@ -934,8 +954,19 @@ mod win {
     ) -> LRESULT {
         match msg {
             WM_ERASEBKGND => LRESULT(1),
+            WM_HOTKEY => {
+                if w.0 as i32 == HOT_LOUPE_ESC {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_TIMER => {
                 if w.0 == TIMER_LOUPE {
+                    let esc_hk = LOUPE_STATE.with(|c| c.borrow().as_ref().is_some_and(|s| s.esc_hk));
+                    if !esc_hk && (GetAsyncKeyState(VK_ESCAPE_U32 as i32) as u16 & 0x8001) != 0 {
+                        let _ = DestroyWindow(hwnd);
+                        return LRESULT(0);
+                    }
                     let mut pt = POINT { x: 0, y: 0 };
                     let _ = GetCursorPos(&mut pt);
                     let (wx, wy) = place_loupe(pt);
@@ -1050,7 +1081,7 @@ mod win {
                 let old_f = SelectObject(hdc, font);
                 let _ = SetBkMode(hdc, TRANSPARENT);
                 let _ = SetTextColor(hdc, COLORREF(0x00F4_F4F5));
-                let txt = format!("{}  ({pt_x},{pt_y})  {zoom:.0}×", format_hex_rgb(cr));
+                let txt = format!("{} ({pt_x},{pt_y}) {zoom:.0}×  Esc", format_hex_rgb(cr));
                 let wide: Vec<u16> = txt.encode_utf16().collect();
                 let _ = TextOutW(hdc, 28, LOUPE_IMG + 6, &wide);
                 let _ = SelectObject(hdc, old_f);
@@ -1071,6 +1102,7 @@ mod win {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = UnregisterHotKey(hwnd, HOT_LOUPE_ESC);
                 let _ = KillTimer(hwnd, TIMER_LOUPE);
                 LOUPE_HWND.store(0, Ordering::SeqCst);
                 LOUPE_STATE.with(|c| *c.borrow_mut() = None);

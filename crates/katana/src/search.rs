@@ -381,6 +381,10 @@ impl Engine {
                 )]
             }
             Route::Unified { query } => {
+                let q_trim = query.trim();
+                if q_trim.starts_with('/') {
+                    return slash_command_hits(q_trim);
+                }
                 let now = now_unix_secs();
                 let mut hits = Vec::new();
                 let folder_paths: std::collections::HashSet<String> = self
@@ -389,7 +393,6 @@ impl Engine {
                     .filter_map(launch_path)
                     .map(|p| normalize_path_key(&p))
                     .collect();
-                let q_trim = query.trim();
                 let ql = q_trim.to_ascii_lowercase();
                 let ql_b = ql.as_bytes();
                 let pat = FuzzyEngine::prepare(q_trim);
@@ -907,7 +910,7 @@ fn zoom_hits_for(active: bool, rest: &str) -> Vec<Hit> {
     hits.push(Hit::new(
         "zoom:loupe:4",
         "Cursor loupe + color picker  (4×)",
-        "Ctrl+Alt+2  ·  click-through pixel lens",
+        "Ctrl+Alt+2  ·  click-through pixel lens · Esc exits",
         0.92,
         HitKind::Keyword,
     ));
@@ -919,6 +922,69 @@ fn zoom_hits_for(active: bool, rest: &str) -> Vec<Hit> {
         HitKind::Keyword,
     ));
     hits
+}
+
+fn slash_command_hits(raw: &str) -> Vec<Hit> {
+    let mut all = command_hits();
+    for (cmd, sub, kind) in [
+        ("/f", "Files & folder browser", HitKind::File),
+        ("/k", "Launch apps, shortcuts & commands", HitKind::Keyword),
+        ("/pin", "Toggle window Always-on-Top", HitKind::Window),
+        ("/alpha", "Adjust window opacity", HitKind::Window),
+        ("/loupe", "Cursor pixel loupe & color picker", HitKind::Keyword),
+    ] {
+        all.push(Hit {
+            id: format!("cmd:{cmd}"),
+            title: cmd.to_string(),
+            subtitle: sub.into(),
+            score: 1.0,
+            kind,
+            size: None,
+            type_name: None,
+            is_dir: false,
+            modified: None,
+        });
+    }
+    let filter = raw.trim().trim_start_matches('/').trim().to_ascii_lowercase();
+    if filter.is_empty() {
+        return all;
+    }
+    let fb = filter.as_bytes();
+    let mut matched = Vec::new();
+    for mut h in all {
+        let name = h
+            .id
+            .strip_prefix("cmd:/")
+            .unwrap_or(&h.title)
+            .to_ascii_lowercase();
+        let score = if name == filter {
+            Some(1.0)
+        } else if starts_ignore_ascii(&name, fb) {
+            Some(0.95)
+        } else if contains_ignore_ascii(&name, fb) {
+            Some(0.85)
+        } else if contains_ignore_ascii(&h.subtitle, fb) {
+            Some(0.70)
+        } else {
+            None
+        };
+        if let Some(s) = score {
+            h.score = s;
+            matched.push(h);
+        }
+    }
+    matched.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    matched
+}
+
+pub fn is_slash_menu(q: &str) -> bool {
+    let t = q.trim_start();
+    t.starts_with('/') && matches!(katana_core::route(&Query::parse(t), false), Route::Unified { .. })
 }
 
 fn command_hits() -> Vec<Hit> {
@@ -1232,10 +1298,15 @@ pub fn window_hits_from(
     merge_hits(hits, limit)
 }
 
-/// File browser, clipboard history, todo list, window list, and home (recents + commands)
+/// File browser, clipboard history, todo list, window list, slash menu, and home
 /// share wheel + scrollbar.
 pub fn list_scroll_mode(q: &str) -> bool {
-    is_home_query(q) || is_file_blade(q) || is_clip_blade(q) || todo_list_mode(q) || is_win_blade(q)
+    is_home_query(q)
+        || is_slash_menu(q)
+        || is_file_blade(q)
+        || is_clip_blade(q)
+        || todo_list_mode(q)
+        || is_win_blade(q)
 }
 
 /// Visible page size for scrollable lists (matches overlay MAX_ROWS / FILE_PAGE).
@@ -1616,6 +1687,9 @@ pub fn todo_list_mode(q: &str) -> bool {
 pub fn blade_footer(q: &str, composing: bool) -> Option<&'static str> {
     if is_home_query(q) {
         return None;
+    }
+    if is_slash_menu(q) {
+        return Some("↵ open command    ↑↓ select    esc back");
     }
     if is_todo_blade(q) {
         return Some(if composing {
@@ -2610,5 +2684,52 @@ mod tests {
         assert!(!row_detail(&ph[0]).starts_with("keyword "));
         assert!(!row_detail(&th[0]).starts_with("keyword "));
         assert!(!row_detail(&zh[0]).starts_with("keyword "));
+    }
+
+    #[test]
+    fn slash_prefix_shows_only_commands_not_recents() {
+        let mut e = eng();
+        e.recents.touch(
+            &Hit::new("app:notepad.exe", "Notepad", "Application", 1.0, HitKind::App),
+            100,
+        );
+        e.recents.touch(
+            &Hit::new(
+                r"file:C:\docs\policy.pdf",
+                "policy.pdf",
+                r"C:\docs",
+                1.0,
+                HitKind::File,
+            ),
+            101,
+        );
+
+        let (_, all) = e.search("/", None, None, 20);
+        assert!(!all.is_empty());
+        assert!(
+            all.iter().all(|h| h.id.starts_with("cmd:/")),
+            "bare / must show only commands, never history: {all:?}"
+        );
+        assert!(all.iter().any(|h| h.id == "cmd:/pomo"));
+        assert!(all.iter().any(|h| h.id == "cmd:/timer"));
+        assert!(all.iter().any(|h| h.id == "cmd:/zoom"));
+        assert!(all.iter().any(|h| h.id == "cmd:/loupe"));
+        assert!(e.completion("/").is_none());
+        assert!(e.completion("/po").is_none());
+
+        let (_, po) = e.search("/po", None, None, 20);
+        assert!(po.iter().any(|h| h.id == "cmd:/pomo"), "{po:?}");
+        assert!(
+            po.iter().all(|h| h.id.starts_with("cmd:/")),
+            "/po must not show policy.pdf recent: {po:?}"
+        );
+
+        let (_, lo) = e.search("/lo", None, None, 20);
+        assert!(lo.iter().any(|h| h.id == "cmd:/loupe"), "{lo:?}");
+        assert!(lo.iter().all(|h| h.id.starts_with("cmd:/")));
+
+        let (_, ti) = e.search("/ti", None, None, 20);
+        assert!(ti.iter().any(|h| h.id == "cmd:/timer"), "{ti:?}");
+        assert!(ti.iter().all(|h| h.id.starts_with("cmd:/")));
     }
 }
