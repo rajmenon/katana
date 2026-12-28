@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.4.0 — 2026-12-28
+
+### Window pin & opacity (`/win`, `/pin`, `/alpha`)
+- Toggle **Always on Top** (**Win+Alt+T**) and step opacity (**Win+Alt+Down** / **Win+Alt+Up**, clamped 20–100%) on the active window without opening the prompt
+- Interactive `/win` blade (`/w`): fuzzy-filter open windows, **Enter** focuses, **Alt+T** pins/unpins, **Alt+←/→** adjusts opacity live, **Alt+0** resets
+- Handles elevated/UIPI windows with clear toasts, guards against `UpdateLayeredWindow` corruption, preserves `LWA_COLORKEY`, restores `WS_EX_LAYERED` + repaints cleanly at 100%, and resets modified windows from the tray or on exit (`restore_windows_on_exit = true`)
+
+### Timer & Pomodoro (`/timer`, `/pomo`)
+- Unified `/timer` blade (aliases `/tm`, `/countdown`, `/pomo`, `/p`) combining Pomodoro (`25/5`, `50/10`, custom `/timer 40/10`) and countdown timers (`5m`–`30m`, `/timer 5m tea`, `/timer 1h 30m deploy`, `/timer 90s`, `/timer 2:30`)
+- Draggable top-right floating HUD pill (amber focus / green break / indigo timer) with progress bar — click to pause/resume, right-click to open `/timer`, **Win+Alt+P** toggles start/pause
+- Zero background threads (1 s UI timer armed only while running), chime + toast on finish
+
+### Screen zoom & cursor loupe (`/zoom`, `/loupe`)
+- Fullscreen zoom (**Ctrl+Alt+1** or `/zoom [2x|3x|live]`): mouse move pans, wheel/`+`/`-` zooms (1.25×–8×), **L** live refresh, **T** smooth/crisp scaling, **D** freehand draw (**R/G/B/Y/W** colors, **Ctrl+Z** undo, **E** clear, monitor-locked strokes), **C** copy zoomed view
+- Click-through cursor pixel loupe (**Ctrl+Alt+2** or `/loupe [4]`) with center crosshair, color swatch, `#RRGGBB`, coordinates, and zoom readout, plus `/zoom pick` to copy the color under the cursor
+- **Esc** (or right-click on fullscreen zoom) closes both overlays and frees all GDI memory immediately
+
+### Search, real icons & inline folder browsing
+- Real Windows shell/`.exe`/`.lnk`/special-folder/window icons via a bounded two-tier LRU cache with UNC safety and zero startup cost
+- **Enter** on any folder (Unified, `/f`, nested browse, or folder keywords like `downloads`) drills directly into its contents inside Katana with cached `read_dir` and live filtering; `..` or **Esc** steps up
+- **Shift+Enter** opens folders in Windows Explorer or selects files/apps (`explorer.exe /select,"<path>"`)
+- Typing `/` shows only matching commands (never recents/history); calibrated 0–1 ranking, `.lnk`/`.exe` dedup, build-artifact filtering (keeping `target/release/*.exe`), 8-row home screen, 11-row `/` menu, and a slimmer separator-grouped tray menu
+
+### Performance & memory
+- Compact SoA parent-tree `NameIndex` (8 B hot span + 12 B cold meta, lazy path reconstruction, sparse 4 GiB+ maps, `shrink_to_fit()`), `regex` DFA/literal perf features, zero-alloc wildcard/substring fast paths, and incremental candidate-narrowing cache
+- SQLite `auto_vacuum = INCREMENTAL` + memory/WAL caps + one-time freelist `VACUUM` + in-memory header caches for `/clip` and `/todo` (image BLOBs never cached in RAM)
+- Non-blocking splash (`< 25 ms` boot to tray/hotkey), PE resource icon loading, cached GDI brushes/fonts + lazy backbuffer, `dwmapi.dll` leak fix, non-admin USN thread exit, and idle working-set trimming (~1.4 MiB idle WS)
+
 ## 0.3.9 — 2026-11-26
 
 ### Screen recording (`/rec`)
