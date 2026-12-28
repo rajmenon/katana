@@ -33,6 +33,13 @@ pub enum Outcome {
     PendingShell { cmdline: String, admin: bool },
     /// The command could not be started. The overlay stays up and shows `message`.
     CmdFailed { message: String },
+    /// Pomodoro or countdown timer state changed; UI syncs 1s timer & HUD pill.
+    ClockChanged {
+        toast: Option<(String, String)>,
+        keep_open: bool,
+    },
+    /// UI hides overlay first, then executes zoom / loupe / color picker.
+    ZoomAction(crate::zoom::ZoomCmd),
 }
 
 #[derive(Debug, Clone)]
@@ -742,6 +749,9 @@ impl Launcher {
             Route::Pin | Route::Opacity { .. } | Route::Windows { .. } => {
                 self.execute_selected_hit()
             }
+            Route::Pomo { .. } | Route::Timer { .. } | Route::Zoom { .. } => {
+                self.execute_selected_hit()
+            }
             Route::Clip { query } if crate::search::is_clip_clear_cmd(&query) => {
                 self.clear_clips()
             }
@@ -769,6 +779,15 @@ impl Launcher {
                 _ => return Err("unknown recording action".into()),
             };
             return Ok(Outcome::NeedRecord(action));
+        }
+        if hit.id.starts_with("pomo:") {
+            return self.execute_pomo_hit(&hit);
+        }
+        if hit.id.starts_with("timer:") {
+            return self.execute_timer_hit(&hit);
+        }
+        if hit.id.starts_with("zoom:") {
+            return self.execute_zoom_hit(&hit);
         }
         if let Some(path) = hit.id.strip_prefix("reco:") {
             if !self.dry_run {
@@ -924,6 +943,159 @@ impl Launcher {
             return Ok(Outcome::FocusWindow(hwnd));
         }
         Err("unknown window action".into())
+    }
+
+    fn execute_pomo_hit(&mut self, hit: &Hit) -> Result<Outcome, String> {
+        if hit.id == "pomo:err" {
+            return Err(hit.subtitle.clone());
+        }
+        if let Some(spec) = hit.id.strip_prefix("pomo:start:") {
+            let (w, b) = crate::timer::parse_pomo_custom(spec).ok_or("invalid Pomodoro duration")?;
+            let snap = crate::timer::pomo_start_custom(w, b);
+            return Ok(Outcome::ClockChanged {
+                toast: Some((
+                    format!("Pomodoro started ({w}/{b}m)"),
+                    format!("{} remaining", crate::timer::format_mmss(snap.remaining_secs)),
+                )),
+                keep_open: false,
+            });
+        }
+        match hit.id.as_str() {
+            "pomo:toggle" => {
+                let snap = crate::timer::pomo_toggle_pause();
+                self.update_query("/pomo");
+                let title = if snap.paused {
+                    "Pomodoro paused"
+                } else {
+                    "Pomodoro running"
+                };
+                Ok(Outcome::ClockChanged {
+                    toast: Some((
+                        title.into(),
+                        format!(
+                            "{} {} (#{})",
+                            snap.phase.label(),
+                            crate::timer::format_mmss(snap.remaining_secs),
+                            snap.completed
+                        ),
+                    )),
+                    keep_open: true,
+                })
+            }
+            "pomo:skip" => {
+                let ev = crate::timer::pomo_skip().ok_or("no active Pomodoro")?;
+                self.update_query("/pomo");
+                Ok(Outcome::ClockChanged {
+                    toast: Some((ev.title, ev.body)),
+                    keep_open: true,
+                })
+            }
+            "pomo:reset" => {
+                let snap = crate::timer::pomo_reset().ok_or("no active Pomodoro")?;
+                self.update_query("/pomo");
+                Ok(Outcome::ClockChanged {
+                    toast: Some((
+                        "Pomodoro reset".into(),
+                        format!("{} paused (#0)", crate::timer::format_mmss(snap.remaining_secs)),
+                    )),
+                    keep_open: true,
+                })
+            }
+            "pomo:stop" => {
+                crate::timer::pomo_stop();
+                self.update_query("/pomo");
+                Ok(Outcome::ClockChanged {
+                    toast: Some(("Pomodoro stopped".into(), "Counter cleared".into())),
+                    keep_open: false,
+                })
+            }
+            _ => Err("unknown Pomodoro action".into()),
+        }
+    }
+
+    fn execute_timer_hit(&mut self, hit: &Hit) -> Result<Outcome, String> {
+        if hit.id == "timer:err" {
+            return Err(hit.subtitle.clone());
+        }
+        if let Some(spec) = hit.id.strip_prefix("timer:start:") {
+            let (secs_s, label) = spec.split_once(':').ok_or("invalid timer spec")?;
+            let secs: u64 = secs_s.parse().map_err(|_| "invalid timer seconds")?;
+            let snap = crate::timer::timer_start(secs, label.to_string());
+            let title = if snap.label.is_empty() {
+                format!("Timer started ({})", crate::timer::format_mmss(snap.remaining_secs))
+            } else {
+                format!("{} ({})", snap.label, crate::timer::format_mmss(snap.remaining_secs))
+            };
+            return Ok(Outcome::ClockChanged {
+                toast: Some((title, "Countdown running".into())),
+                keep_open: false,
+            });
+        }
+        if let Some(add_s) = hit.id.strip_prefix("timer:add:") {
+            let add: u64 = add_s.parse().map_err(|_| "invalid add seconds")?;
+            let snap = crate::timer::timer_add(add).ok_or("no active timer")?;
+            self.update_query("/timer");
+            return Ok(Outcome::ClockChanged {
+                toast: Some((
+                    format!("Timer +{}s", add),
+                    format!("{} remaining", crate::timer::format_mmss(snap.remaining_secs)),
+                )),
+                keep_open: true,
+            });
+        }
+        match hit.id.as_str() {
+            "timer:toggle" => {
+                let snap = crate::timer::timer_toggle_pause().ok_or("no active timer")?;
+                self.update_query("/timer");
+                Ok(Outcome::ClockChanged {
+                    toast: Some((
+                        if snap.paused { "Timer paused" } else { "Timer resumed" }.into(),
+                        crate::timer::format_mmss(snap.remaining_secs),
+                    )),
+                    keep_open: true,
+                })
+            }
+            "timer:stop" => {
+                crate::timer::timer_stop();
+                self.update_query("/timer");
+                Ok(Outcome::ClockChanged {
+                    toast: Some(("Timer stopped".into(), "Countdown cleared".into())),
+                    keep_open: false,
+                })
+            }
+            _ => Err("unknown timer action".into()),
+        }
+    }
+
+    fn execute_zoom_hit(&mut self, hit: &Hit) -> Result<Outcome, String> {
+        if hit.id == "zoom:err" {
+            return Err(hit.subtitle.clone());
+        }
+        if let Some(f) = hit.id.strip_prefix("zoom:screen:") {
+            let factor = f.parse::<f32>().unwrap_or(crate::zoom::DEFAULT_SCREEN_ZOOM);
+            return Ok(Outcome::ZoomAction(crate::zoom::ZoomCmd::Screen {
+                factor: crate::zoom::clamp_zoom(factor),
+                live: false,
+            }));
+        }
+        if let Some(f) = hit.id.strip_prefix("zoom:live:") {
+            let factor = f.parse::<f32>().unwrap_or(crate::zoom::DEFAULT_SCREEN_ZOOM);
+            return Ok(Outcome::ZoomAction(crate::zoom::ZoomCmd::Screen {
+                factor: crate::zoom::clamp_zoom(factor),
+                live: true,
+            }));
+        }
+        if let Some(f) = hit.id.strip_prefix("zoom:loupe:") {
+            let factor = f.parse::<f32>().unwrap_or(crate::zoom::DEFAULT_LOUPE_ZOOM);
+            return Ok(Outcome::ZoomAction(crate::zoom::ZoomCmd::Loupe {
+                factor: crate::zoom::clamp_loupe_zoom(factor),
+            }));
+        }
+        match hit.id.as_str() {
+            "zoom:pick" => Ok(Outcome::ZoomAction(crate::zoom::ZoomCmd::PickColor)),
+            "zoom:stop" => Ok(Outcome::ZoomAction(crate::zoom::ZoomCmd::Stop)),
+            _ => Err("unknown zoom action".into()),
+        }
     }
 
     pub fn selected_window_hwnd(&self) -> Option<isize> {

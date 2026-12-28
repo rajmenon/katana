@@ -87,6 +87,9 @@ mod win {
     const HOT_PIN: i32 = 9;
     const HOT_ALPHA_DOWN: i32 = 10;
     const HOT_ALPHA_UP: i32 = 11;
+    const HOT_POMO: i32 = 12;
+    const HOT_ZOOM: i32 = 13;
+    const HOT_LOUPE: i32 = 14;
     const TRAY_CB: u32 = 0x8001;
     const WM_WAKE: u32 = 0x8002;
     const WM_SHELL_DONE: u32 = 0x8003;
@@ -101,6 +104,13 @@ mod win {
     const MENU_RECS: usize = 1009;
     const MENU_WIN: usize = 1010;
     const MENU_WIN_RESET: usize = 1011;
+    const MENU_POMO: usize = 1012;
+    const MENU_TIMER: usize = 1013;
+    const MENU_ZOOM: usize = 1014;
+    const MENU_LOUPE: usize = 1015;
+    const MENU_ZOOM_STOP: usize = 1016;
+    const MENU_CLOCK_PAUSE: usize = 1017;
+    const MENU_CLOCK_STOP: usize = 1018;
     const VK_ESCAPE: u16 = 0x1B;
     const VK_RETURN: u16 = 0x0D;
     const VK_BACK: u16 = 0x08;
@@ -144,6 +154,20 @@ mod win {
     const DIR_COLOR: u32 = 0x0038_B8E8;
     const FILE_COLOR: u32 = 0x00D0_D0D4;
     const TIMER_FAIL: usize = 1;
+    const TIMER_CLOCK: usize = 2;
+    static CLOCK_HUD: AtomicIsize = AtomicIsize::new(0);
+    static CLOCK_TIMER_ON: AtomicBool = AtomicBool::new(false);
+    static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+    static HUD_DRAG: AtomicBool = AtomicBool::new(false);
+    static HUD_MOVED: AtomicBool = AtomicBool::new(false);
+    static HUD_DRAG_DX: AtomicI32 = AtomicI32::new(0);
+    static HUD_DRAG_DY: AtomicI32 = AtomicI32::new(0);
+    static HUD_DOWN_X: AtomicI32 = AtomicI32::new(0);
+    static HUD_DOWN_Y: AtomicI32 = AtomicI32::new(0);
+    static HUD_POS_SET: AtomicBool = AtomicBool::new(false);
+    static HUD_X: AtomicI32 = AtomicI32::new(0);
+    static HUD_Y: AtomicI32 = AtomicI32::new(0);
+    static HUD_CLASS: AtomicBool = AtomicBool::new(false);
 
     static VISIBLE: AtomicBool = AtomicBool::new(false);
     static LAST_H: AtomicI32 = AtomicI32::new(0);
@@ -367,6 +391,13 @@ mod win {
                         let _ = KillTimer(hwnd, TIMER_FAIL);
                     }
                     let _ = InvalidateRect(hwnd, None, false);
+                } else if w.0 == TIMER_CLOCK {
+                    let events = crate::timer::tick_one_second();
+                    for ev in events {
+                        crate::timer::play_chime(ev.is_pomo);
+                        tray_info(hwnd, &ev.title, &ev.body);
+                    }
+                    sync_clock_ui(hwnd);
                 }
                 LRESULT(0)
             }
@@ -870,6 +901,37 @@ mod win {
                         let step = OPACITY_STEP.load(Ordering::Relaxed) as i16;
                         run_hotkey_opacity(hwnd, step);
                     }
+                    HOT_POMO => {
+                        let snap = crate::timer::pomo_toggle_pause();
+                        sync_clock_ui(hwnd);
+                        let title = if snap.paused {
+                            "Pomodoro paused"
+                        } else {
+                            "Pomodoro running"
+                        };
+                        tray_info(
+                            hwnd,
+                            title,
+                            &format!(
+                                "{} {} (#{})",
+                                snap.phase.label(),
+                                crate::timer::format_mmss(snap.remaining_secs),
+                                snap.completed
+                            ),
+                        );
+                    }
+                    HOT_ZOOM => {
+                        if VISIBLE.load(Ordering::SeqCst) {
+                            hide(hwnd);
+                        }
+                        crate::zoom::toggle_screen_zoom(crate::zoom::DEFAULT_SCREEN_ZOOM);
+                    }
+                    HOT_LOUPE => {
+                        if VISIBLE.load(Ordering::SeqCst) {
+                            hide(hwnd);
+                        }
+                        crate::zoom::toggle_loupe(crate::zoom::DEFAULT_LOUPE_ZOOM);
+                    }
                     _ => {}
                 }
                 LRESULT(0)
@@ -902,6 +964,30 @@ mod win {
                     }
                     MENU_REC_STOP => crate::record::request_stop(),
                     MENU_RECS => open_rec_folder(),
+                    MENU_POMO => show_blade(hwnd, "/pomo"),
+                    MENU_TIMER => show_blade(hwnd, "/timer "),
+                    MENU_ZOOM => {
+                        hide(hwnd);
+                        crate::zoom::toggle_screen_zoom(crate::zoom::DEFAULT_SCREEN_ZOOM);
+                    }
+                    MENU_LOUPE => {
+                        hide(hwnd);
+                        crate::zoom::toggle_loupe(crate::zoom::DEFAULT_LOUPE_ZOOM);
+                    }
+                    MENU_ZOOM_STOP => crate::zoom::stop_all(),
+                    MENU_CLOCK_PAUSE => {
+                        if crate::timer::pomo_snapshot().is_some() {
+                            let _ = crate::timer::pomo_toggle_pause();
+                        } else {
+                            let _ = crate::timer::timer_toggle_pause();
+                        }
+                        sync_clock_ui(hwnd);
+                    }
+                    MENU_CLOCK_STOP => {
+                        crate::timer::pomo_stop();
+                        crate::timer::timer_stop();
+                        sync_clock_ui(hwnd);
+                    }
                     MENU_QUIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -960,6 +1046,9 @@ mod win {
                     HOT_PIN,
                     HOT_ALPHA_DOWN,
                     HOT_ALPHA_UP,
+                    HOT_POMO,
+                    HOT_ZOOM,
+                    HOT_LOUPE,
                 ] {
                     let _ = UnregisterHotKey(hwnd, id);
                 }
@@ -968,6 +1057,9 @@ mod win {
                     let _ = CloseHandle(HANDLE(h as *mut _));
                 }
                 crate::keepawake::set(false);
+                let _ = KillTimer(hwnd, TIMER_CLOCK);
+                hide_clock_hud();
+                crate::zoom::stop_all();
                 if RESTORE_WINDOWS_ON_EXIT.load(Ordering::SeqCst) {
                     let _ = crate::window_ops::reset_all();
                 }
@@ -1764,6 +1856,294 @@ mod win {
         let _ = crate::exec::open_in_shell(&dir);
     }
 
+    fn sync_clock_ui(hwnd: HWND) {
+        let running = crate::timer::any_running();
+        let active = crate::timer::any_active();
+        let was_running = CLOCK_TIMER_ON.swap(running, Ordering::SeqCst);
+        unsafe {
+            if running && !was_running {
+                let _ = SetTimer(hwnd, TIMER_CLOCK, 1000, None);
+            } else if !running && was_running {
+                let _ = KillTimer(hwnd, TIMER_CLOCK);
+            }
+        }
+        if active {
+            ensure_clock_hud();
+            let raw = CLOCK_HUD.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = InvalidateRect(HWND(raw as *mut _), None, false);
+                }
+            }
+        } else {
+            hide_clock_hud();
+        }
+        refresh_tray_tip(hwnd);
+        // Keep open /pomo or /timer blade ticking live.
+        if VISIBLE.load(Ordering::SeqCst) {
+            let need_redraw = if let Ok(mut g) = STATE.lock() {
+                if let Some(ln) = g.as_mut() {
+                    if matches!(
+                        katana_core::slash_verb(&ln.query),
+                        Some("pomo" | "pomodoro" | "p" | "timer" | "tm" | "countdown")
+                    ) {
+                        let q = ln.query.clone();
+                        let c = ln.caret;
+                        ln.update_query_keep_caret(&q, c);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if need_redraw {
+                relayout(hwnd);
+            }
+        }
+    }
+
+    const HUD_W: i32 = 178;
+    const HUD_H: i32 = 34;
+    const HUD_H_SUB: i32 = 48;
+
+    fn ensure_clock_hud() {
+        let h = if crate::timer::hud_summary().and_then(|s| s.sub).is_some() {
+            HUD_H_SUB
+        } else {
+            HUD_H
+        };
+        let existing = CLOCK_HUD.load(Ordering::SeqCst);
+        if existing != 0 {
+            let hx = HUD_X.load(Ordering::Relaxed);
+            let hy = HUD_Y.load(Ordering::Relaxed);
+            unsafe {
+                let _ = SetWindowPos(
+                    HWND(existing as *mut _),
+                    HWND_TOPMOST,
+                    hx,
+                    hy,
+                    HUD_W,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            return;
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            if !HUD_CLASS.swap(true, Ordering::SeqCst) {
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(clock_hud_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("KatanaClockHud"),
+                    hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+            }
+            let (x, y) = if HUD_POS_SET.load(Ordering::Relaxed) {
+                (HUD_X.load(Ordering::Relaxed), HUD_Y.load(Ordering::Relaxed))
+            } else {
+                let sw = GetSystemMetrics(SM_CXSCREEN);
+                let x = (sw - HUD_W - 24).max(12);
+                let y = 24;
+                HUD_X.store(x, Ordering::Relaxed);
+                HUD_Y.store(y, Ordering::Relaxed);
+                HUD_POS_SET.store(true, Ordering::Relaxed);
+                (x, y)
+            };
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                w!("KatanaClockHud"),
+                w!("Katana Clock"),
+                WS_POPUP,
+                x,
+                y,
+                HUD_W,
+                h,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetLayeredWindowAttributes(
+                hwnd,
+                COLORREF(0),
+                238,
+                windows::Win32::UI::WindowsAndMessaging::LWA_ALPHA,
+            );
+            let rgn = CreateRoundRectRgn(0, 0, HUD_W + 1, h + 1, 14, 14);
+            let _ = SetWindowRgn(hwnd, rgn, true);
+            CLOCK_HUD.store(hwnd.0 as isize, Ordering::SeqCst);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+
+    fn hide_clock_hud() {
+        let raw = CLOCK_HUD.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(raw as *mut _));
+            }
+        }
+    }
+
+    unsafe extern "system" fn clock_hud_proc(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+    ) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::RoundRect;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_MOUSEMOVE: u32 = 0x0200;
+        const WM_RBUTTONUP: u32 = 0x0205;
+        match msg {
+            WM_LBUTTONDOWN => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                HUD_DOWN_X.store(pt.x, Ordering::Relaxed);
+                HUD_DOWN_Y.store(pt.y, Ordering::Relaxed);
+                HUD_DRAG_DX.store(pt.x - HUD_X.load(Ordering::Relaxed), Ordering::Relaxed);
+                HUD_DRAG_DY.store(pt.y - HUD_Y.load(Ordering::Relaxed), Ordering::Relaxed);
+                HUD_DRAG.store(true, Ordering::Relaxed);
+                HUD_MOVED.store(false, Ordering::Relaxed);
+                let _ = SetCapture(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                if HUD_DRAG.load(Ordering::Relaxed) {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let dx = (pt.x - HUD_DOWN_X.load(Ordering::Relaxed)).abs();
+                    let dy = (pt.y - HUD_DOWN_Y.load(Ordering::Relaxed)).abs();
+                    if dx > 4 || dy > 4 {
+                        HUD_MOVED.store(true, Ordering::Relaxed);
+                    }
+                    if HUD_MOVED.load(Ordering::Relaxed) {
+                        let nx = pt.x - HUD_DRAG_DX.load(Ordering::Relaxed);
+                        let ny = pt.y - HUD_DRAG_DY.load(Ordering::Relaxed);
+                        HUD_X.store(nx, Ordering::Relaxed);
+                        HUD_Y.store(ny, Ordering::Relaxed);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if HUD_DRAG.swap(false, Ordering::Relaxed) {
+                    let _ = ReleaseCapture();
+                    if !HUD_MOVED.load(Ordering::Relaxed) {
+                        if crate::timer::pomo_snapshot().is_some() {
+                            let _ = crate::timer::pomo_toggle_pause();
+                        } else {
+                            let _ = crate::timer::timer_toggle_pause();
+                        }
+                        let main = MAIN_HWND.load(Ordering::SeqCst);
+                        if main != 0 {
+                            sync_clock_ui(HWND(main as *mut _));
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let main = MAIN_HWND.load(Ordering::SeqCst);
+                if main != 0 {
+                    let q = if crate::timer::pomo_snapshot().is_some() {
+                        "/pomo"
+                    } else {
+                        "/timer"
+                    };
+                    show_blade(HWND(main as *mut _), q);
+                }
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let Some(sum) = crate::timer::hud_summary() else {
+                    let _ = EndPaint(hwnd, &ps);
+                    return LRESULT(0);
+                };
+                let h = if sum.sub.is_some() { HUD_H_SUB } else { HUD_H };
+                let rgn = CreateRoundRectRgn(0, 0, HUD_W + 1, h + 1, 14, 14);
+                let _ = SetWindowRgn(hwnd, rgn, false);
+                let accent = match sum.kind {
+                    crate::timer::HudKind::Focus => ACCENT,            // amber
+                    crate::timer::HudKind::Break => 0x0081_B910,       // emerald (BGR)
+                    crate::timer::HudKind::Timer => 0x00F1_6663,       // indigo (BGR)
+                };
+                let br_bg = CreateSolidBrush(COLORREF(BG));
+                let pen = CreatePen(PS_SOLID, 1, COLORREF(if sum.paused { MUTED } else { accent }));
+                let old_b = SelectObject(hdc, br_bg);
+                let old_p = SelectObject(hdc, pen);
+                let _ = RoundRect(hdc, 0, 0, HUD_W, h, 14, 14);
+                SelectObject(hdc, old_b);
+                SelectObject(hdc, old_p);
+                let _ = DeleteObject(br_bg);
+                let _ = DeleteObject(pen);
+
+                let _ = SetBkMode(hdc, TRANSPARENT);
+                let font = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+                let old_f = SelectObject(hdc, font);
+                let _ = SetTextColor(hdc, COLORREF(if sum.paused { MUTED } else { TEXT }));
+                let wtxt: Vec<u16> = sum.text.encode_utf16().collect();
+                let _ = TextOutW(hdc, 12, 8, &wtxt);
+                SelectObject(hdc, old_f);
+                let _ = DeleteObject(font);
+
+                if let Some(sub) = &sum.sub {
+                    let sfont = CreateFontW(-11, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
+                    let old_sf = SelectObject(hdc, sfont);
+                    let _ = SetTextColor(hdc, COLORREF(MUTED));
+                    let wsub: Vec<u16> = sub.encode_utf16().collect();
+                    let _ = TextOutW(hdc, 12, 26, &wsub);
+                    SelectObject(hdc, old_sf);
+                    let _ = DeleteObject(sfont);
+                }
+
+                // Thin progress bar along bottom edge
+                let bar_w = ((HUD_W - 20) as f32 * sum.progress.clamp(0.0, 1.0)).round() as i32;
+                if bar_w > 0 {
+                    let bar = RECT {
+                        left: 10,
+                        top: h - 5,
+                        right: 10 + bar_w,
+                        bottom: h - 3,
+                    };
+                    let br_acc = CreateSolidBrush(COLORREF(accent));
+                    FillRect(hdc, &bar, br_acc);
+                    let _ = DeleteObject(br_acc);
+                }
+
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                CLOCK_HUD.store(0, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
     fn tray_info(hwnd: HWND, title: &str, text: &str) {
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
@@ -1874,6 +2254,24 @@ mod win {
             Outcome::PendingShell { cmdline, admin } => {
                 // Return to the message loop. The spawn thread posts WM_SHELL_DONE.
                 begin_shell(hwnd, cmdline, admin);
+            }
+            Outcome::ClockChanged { toast, keep_open } => {
+                sync_clock_ui(hwnd);
+                if let Some((title, text)) = toast {
+                    tray_info(hwnd, &title, &text);
+                }
+                if keep_open {
+                    relayout(hwnd);
+                } else {
+                    hide(hwnd);
+                }
+            }
+            Outcome::ZoomAction(cmd) => {
+                // Hide overlay before capturing screen so Katana never appears inside zoom/color pick.
+                hide(hwnd);
+                if let Some(hex) = crate::zoom::run_cmd(cmd) {
+                    tray_info(hwnd, "Color copied", &hex);
+                }
             }
         }
         Ok(())
@@ -2727,8 +3125,12 @@ mod win {
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_TIP;
+            let tip_owned;
             let tip = if crate::record::is_recording() {
                 "Katana — recording · click the dot to stop\0"
+            } else if let Some(status) = crate::timer::tray_status() {
+                tip_owned = format!("Katana — {status}\0");
+                tip_owned.as_str()
             } else if crate::keepawake::is_on() {
                 "Katana — screen awake\0"
             } else {
@@ -2737,6 +3139,9 @@ mod win {
             let t: Vec<u16> = tip.encode_utf16().collect();
             let n = t.len().min(nid.szTip.len());
             nid.szTip[..n].copy_from_slice(&t[..n]);
+            if nid.szTip.len() > 0 && n == nid.szTip.len() {
+                nid.szTip[n - 1] = 0;
+            }
             let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
@@ -2790,6 +3195,32 @@ mod win {
                     windows::core::PCWSTR(label.as_ptr()),
                 );
             }
+            if crate::zoom::is_active() {
+                let _ = AppendMenuW(menu, MF_STRING, MENU_ZOOM_STOP, w!("Stop zoom / loupe"));
+            }
+            if let Some(status) = crate::timer::tray_status() {
+                let pause_label: Vec<u16> = format!(
+                    "{}  ({status})\0",
+                    if crate::timer::any_running() {
+                        "Pause clock"
+                    } else {
+                        "Resume clock"
+                    }
+                )
+                .encode_utf16()
+                .collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_CLOCK_PAUSE,
+                    windows::core::PCWSTR(pause_label.as_ptr()),
+                );
+                let _ = AppendMenuW(menu, MF_STRING, MENU_CLOCK_STOP, w!("Stop clock"));
+            }
+            let _ = AppendMenuW(menu, MF_STRING, MENU_POMO, w!("Pomodoro…\tWin+Alt+P"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_TIMER, w!("Countdown timer…"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_ZOOM, w!("Screen zoom\tCtrl+Alt+1"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_LOUPE, w!("Cursor loupe\tCtrl+Alt+2"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_KW, w!("Edit shortcuts…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_TODO, w!("Edit todos…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SET, w!("Settings…"));
@@ -2984,8 +3415,15 @@ mod win {
             let _ = AddClipboardFormatListener(hwnd);
 
             let settings = crate::persist::Settings::load(&crate::persist::settings_path());
+            MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
             OPACITY_STEP.store(settings.opacity_step as i32, Ordering::SeqCst);
             RESTORE_WINDOWS_ON_EXIT.store(settings.restore_windows_on_exit, Ordering::SeqCst);
+            crate::timer::configure_pomo(crate::timer::PomoConfig {
+                work_mins: settings.pomo_work_mins,
+                short_mins: settings.pomo_short_mins,
+                long_mins: settings.pomo_long_mins,
+                cycles: settings.pomo_cycles,
+            });
             let reg = |id: i32, spec: &str, fallback_mod: HOT_KEY_MODIFIERS, fallback_vk: u32| {
                 if let Some((mods, vk)) = crate::persist::parse_hotkey(spec) {
                     let _ = RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods), vk);
@@ -3036,6 +3474,24 @@ mod win {
                 &settings.opacity_up_hotkey,
                 MOD_WIN | MOD_ALT,
                 0x26,
+            );
+            reg_opt(
+                HOT_POMO,
+                &settings.pomo_hotkey,
+                MOD_WIN | MOD_ALT,
+                b'P' as u32,
+            );
+            reg_opt(
+                HOT_ZOOM,
+                &settings.zoom_hotkey,
+                MOD_CONTROL | MOD_ALT,
+                b'1' as u32,
+            );
+            reg_opt(
+                HOT_LOUPE,
+                &settings.loupe_hotkey,
+                MOD_CONTROL | MOD_ALT,
+                b'2' as u32,
             );
             let _ = RegisterHotKey(hwnd, HOT_SHOT_REGION, HOT_KEY_MODIFIERS(0), 0x2C);
             let _ = RegisterHotKey(hwnd, HOT_SHOT_WIN, MOD_ALT, 0x2C);

@@ -176,6 +176,27 @@ pub struct Settings {
     /// Folder for MP4s. Empty uses `%USERPROFILE%\Videos\Katana`.
     #[serde(default)]
     pub rec_output_dir: String,
+    /// Global hotkey that toggles Pomodoro start/pause. Default Win+Alt+P.
+    #[serde(default = "default_pomo_hotkey")]
+    pub pomo_hotkey: String,
+    /// Global hotkey that toggles fullscreen screen zoom. Default Ctrl+Alt+1.
+    #[serde(default = "default_zoom_hotkey")]
+    pub zoom_hotkey: String,
+    /// Global hotkey that toggles floating cursor loupe. Default Ctrl+Alt+2.
+    #[serde(default = "default_loupe_hotkey")]
+    pub loupe_hotkey: String,
+    /// Pomodoro focus duration in minutes (1..=180). Default 25.
+    #[serde(default = "default_pomo_work_mins")]
+    pub pomo_work_mins: u32,
+    /// Pomodoro short break in minutes (1..=60). Default 5.
+    #[serde(default = "default_pomo_short_mins")]
+    pub pomo_short_mins: u32,
+    /// Pomodoro long break in minutes (1..=90). Default 15.
+    #[serde(default = "default_pomo_long_mins")]
+    pub pomo_long_mins: u32,
+    /// Focus sessions per cycle before long break (1..=12). Default 4.
+    #[serde(default = "default_pomo_cycles")]
+    pub pomo_cycles: u32,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -272,6 +293,50 @@ fn default_rec_hotkey() -> String {
 
 fn default_rec_fps() -> u32 {
     30
+}
+
+fn default_pomo_hotkey() -> String {
+    "win+alt+p".into()
+}
+
+fn default_zoom_hotkey() -> String {
+    "ctrl+alt+1".into()
+}
+
+fn default_loupe_hotkey() -> String {
+    "ctrl+alt+2".into()
+}
+
+fn default_pomo_work_mins() -> u32 {
+    25
+}
+
+fn default_pomo_short_mins() -> u32 {
+    5
+}
+
+fn default_pomo_long_mins() -> u32 {
+    15
+}
+
+fn default_pomo_cycles() -> u32 {
+    4
+}
+
+pub fn clamp_pomo_work_mins(n: u32) -> u32 {
+    n.clamp(1, 180)
+}
+
+pub fn clamp_pomo_short_mins(n: u32) -> u32 {
+    n.clamp(1, 60)
+}
+
+pub fn clamp_pomo_long_mins(n: u32) -> u32 {
+    n.clamp(1, 90)
+}
+
+pub fn clamp_pomo_cycles(n: u32) -> u32 {
+    n.clamp(1, 12)
 }
 
 /// `0` means "use the default". Anything else is clamped to 1..=60.
@@ -374,6 +439,13 @@ impl Default for Settings {
             rec_audio_system: false,
             rec_audio_mic: false,
             rec_output_dir: String::new(),
+            pomo_hotkey: default_pomo_hotkey(),
+            zoom_hotkey: default_zoom_hotkey(),
+            loupe_hotkey: default_loupe_hotkey(),
+            pomo_work_mins: default_pomo_work_mins(),
+            pomo_short_mins: default_pomo_short_mins(),
+            pomo_long_mins: default_pomo_long_mins(),
+            pomo_cycles: default_pomo_cycles(),
             autostart: false,
             save_shots: true,
             crawl_folders: Vec::new(),
@@ -500,6 +572,10 @@ impl Settings {
             .filter(|d| !d.is_empty())
             .collect();
         s.rec_fps = clamp_rec_fps(s.rec_fps);
+        s.pomo_work_mins = clamp_pomo_work_mins(s.pomo_work_mins);
+        s.pomo_short_mins = clamp_pomo_short_mins(s.pomo_short_mins);
+        s.pomo_long_mins = clamp_pomo_long_mins(s.pomo_long_mins);
+        s.pomo_cycles = clamp_pomo_cycles(s.pomo_cycles);
         s
     }
 
@@ -765,6 +841,13 @@ mod tests {
             rec_audio_system: false,
             rec_audio_mic: false,
             rec_output_dir: String::new(),
+            pomo_hotkey: "win+alt+p".into(),
+            zoom_hotkey: "ctrl+alt+1".into(),
+            loupe_hotkey: "ctrl+alt+2".into(),
+            pomo_work_mins: 50,
+            pomo_short_mins: 10,
+            pomo_long_mins: 20,
+            pomo_cycles: 3,
             autostart: true,
             save_shots: true,
             crawl_folders: vec![r"C:\src".into()],
@@ -797,6 +880,13 @@ mod tests {
         assert!(!Settings::load(&p).rec_audio_system);
         assert!(!Settings::load(&p).rec_audio_mic);
         assert!(Settings::load(&p).rec_output_dir.is_empty());
+        assert_eq!(Settings::load(&p).pomo_hotkey, "win+alt+p");
+        assert_eq!(Settings::load(&p).zoom_hotkey, "ctrl+alt+1");
+        assert_eq!(Settings::load(&p).loupe_hotkey, "ctrl+alt+2");
+        assert_eq!(Settings::load(&p).pomo_work_mins, 25);
+        assert_eq!(Settings::load(&p).pomo_short_mins, 5);
+        assert_eq!(Settings::load(&p).pomo_long_mins, 15);
+        assert_eq!(Settings::load(&p).pomo_cycles, 4);
         assert!(Settings::default().save_shots);
         assert_eq!(Settings::load(&p).clip_history_limit, 100);
         assert!(Settings::load(&p).last_keyword.is_empty());
@@ -859,6 +949,19 @@ mod tests {
         assert_eq!(clamp_opacity_step(0), 5);
         assert_eq!(clamp_opacity_step(12), 12);
         assert_eq!(clamp_opacity_step(40), 25);
+        assert_eq!(s.pomo_hotkey, "win+alt+p");
+        assert_eq!(s.zoom_hotkey, "ctrl+alt+1");
+        assert_eq!(s.loupe_hotkey, "ctrl+alt+2");
+        fs::write(
+            &path,
+            "pomo_work_mins = 0\npomo_short_mins = 99\npomo_long_mins = 999\npomo_cycles = 0\n",
+        )
+        .unwrap();
+        let p = Settings::load(&path);
+        assert_eq!(p.pomo_work_mins, 1);
+        assert_eq!(p.pomo_short_mins, 60);
+        assert_eq!(p.pomo_long_mins, 90);
+        assert_eq!(p.pomo_cycles, 1);
         let _ = fs::remove_dir_all(dir);
     }
 

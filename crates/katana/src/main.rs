@@ -13,8 +13,10 @@ mod persist;
 mod record;
 mod search;
 mod splash;
+mod timer;
 mod ui;
 mod window_ops;
+mod zoom;
 
 use std::env;
 use std::time::Duration;
@@ -117,6 +119,13 @@ mod tests {
             ("/op", |r| matches!(r, Route::Opacity { .. })),
             ("/win", |r| matches!(r, Route::Windows { .. })),
             ("/w", |r| matches!(r, Route::Windows { .. })),
+            ("/pomo", |r| matches!(r, Route::Pomo { .. })),
+            ("/p", |r| matches!(r, Route::Pomo { .. })),
+            ("/timer", |r| matches!(r, Route::Timer { .. })),
+            ("/tm", |r| matches!(r, Route::Timer { .. })),
+            ("/zoom", |r| matches!(r, Route::Zoom { .. })),
+            ("/z", |r| matches!(r, Route::Zoom { .. })),
+            ("/loupe", |r| matches!(r, Route::Zoom { rest } if rest == "loupe")),
         ];
         for (input, pred) in cases {
             let r = e.route_str(input);

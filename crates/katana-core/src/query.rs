@@ -61,6 +61,9 @@ pub enum Route {
     Pin,
     Opacity { arg: String },
     Windows { query: String },
+    Pomo { rest: String },
+    Timer { rest: String },
+    Zoom { rest: String },
     Unified { query: String },
 }
 
@@ -254,6 +257,31 @@ pub fn route(q: &Query, known_keyword: bool) -> Route {
             "win" | "windows" | "w" => {
                 return Route::Windows {
                     query: q.rest.clone(),
+                };
+            }
+            "pomo" | "pomodoro" | "p" => {
+                return Route::Pomo {
+                    rest: q.rest.clone(),
+                };
+            }
+            "timer" | "tm" | "countdown" => {
+                return Route::Timer {
+                    rest: q.rest.clone(),
+                };
+            }
+            "zoom" | "z" | "mag" => {
+                return Route::Zoom {
+                    rest: q.rest.clone(),
+                };
+            }
+            "loupe" => {
+                let r = q.rest.trim();
+                return Route::Zoom {
+                    rest: if r.is_empty() {
+                        "loupe".into()
+                    } else {
+                        format!("loupe {r}")
+                    },
                 };
             }
             "keywords" | "kw" | "k" | "editkw" => {
@@ -510,6 +538,21 @@ mod tests {
         assert!(matches!(r("pin", false), Route::Unified { .. }));
         assert!(matches!(r("win", false), Route::Unified { .. }));
         assert!(matches!(r("alpha", false), Route::Unified { .. }));
+        assert_eq!(r("/pomo", false), Route::Pomo { rest: String::new() });
+        assert_eq!(r("/pomodoro 50/10", false), Route::Pomo { rest: "50/10".into() });
+        assert_eq!(r("/p skip", false), Route::Pomo { rest: "skip".into() });
+        assert_eq!(r("/timer", false), Route::Timer { rest: String::new() });
+        assert_eq!(r("/tm 5m tea", false), Route::Timer { rest: "5m tea".into() });
+        assert_eq!(r("/countdown 90s", false), Route::Timer { rest: "90s".into() });
+        assert_eq!(r("/zoom", false), Route::Zoom { rest: String::new() });
+        assert_eq!(r("/z live", false), Route::Zoom { rest: "live".into() });
+        assert_eq!(r("/mag 3", false), Route::Zoom { rest: "3".into() });
+        assert_eq!(r("/loupe", false), Route::Zoom { rest: "loupe".into() });
+        assert_eq!(r("/loupe 6", false), Route::Zoom { rest: "loupe 6".into() });
+        assert!(matches!(r("pomo", false), Route::Unified { .. }));
+        assert!(matches!(r("timer", false), Route::Unified { .. }));
+        assert!(matches!(r("zoom", false), Route::Unified { .. }));
+        assert!(matches!(r("loupe", false), Route::Unified { .. }));
     }
 
     #[test]

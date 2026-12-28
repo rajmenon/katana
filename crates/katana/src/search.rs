@@ -352,6 +352,9 @@ impl Engine {
                 HitKind::Keyword,
             )],
             Route::Rec { action } => rec_hits(*action),
+            Route::Pomo { rest } => pomo_hits_for(crate::timer::pomo_snapshot(), rest),
+            Route::Timer { rest } => timer_hits_for(crate::timer::timer_snapshot(), rest),
+            Route::Zoom { rest } => zoom_hits_for(crate::zoom::is_active(), rest),
             Route::Shot { mode } => {
                 let title = match mode {
                     katana_core::ShotMode::Region => "Region  /sr",
@@ -687,6 +690,237 @@ fn rec_hits(action: katana_core::RecAction) -> Vec<Hit> {
     }
 }
 
+fn pomo_hits_for(snap: Option<crate::timer::PomoSnapshot>, rest: &str) -> Vec<Hit> {
+    let r = rest.trim();
+    if let Some((w, b)) = crate::timer::parse_pomo_custom(r) {
+        return vec![Hit::new(
+            format!("pomo:start:{w}/{b}"),
+            format!("Start Pomodoro  {w} / {b} min"),
+            "focus / break · Enter starts",
+            1.0,
+            HitKind::Keyword,
+        )];
+    }
+    let rl = r.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    if let Some(p) = snap {
+        let state = if p.paused { "PAUSED" } else { "RUNNING" };
+        let toggle_label = if p.paused {
+            format!(
+                "Resume {}  {}  (#{})",
+                p.phase.label(),
+                crate::timer::format_mmss(p.remaining_secs),
+                p.completed
+            )
+        } else {
+            format!(
+                "Pause {}  {}  (#{})",
+                p.phase.label(),
+                crate::timer::format_mmss(p.remaining_secs),
+                p.completed
+            )
+        };
+        hits.push(Hit::new(
+            "pomo:toggle",
+            toggle_label,
+            format!("{state}  ·  cycle {}/{}  ·  {} completed", p.completed % p.cycles, p.cycles, p.completed),
+            1.0,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new("pomo:skip", "Skip phase", "jump to next focus or break", 0.96, HitKind::Keyword));
+        hits.push(Hit::new("pomo:reset", "Reset counter & session", "sets completed #0", 0.94, HitKind::Keyword));
+        hits.push(Hit::new("pomo:stop", "Stop Pomodoro", "hide floating counter", 0.92, HitKind::Keyword));
+    } else {
+        let cfg = crate::timer::default_pomo_config();
+        hits.push(Hit::new(
+            format!("pomo:start:{}/{}", cfg.work_mins, cfg.short_mins),
+            format!("Start Pomodoro  {} / {} min", cfg.work_mins, cfg.short_mins),
+            format!("{} cycles before {}m long break  ·  Win+Alt+P", cfg.cycles, cfg.long_mins),
+            1.0,
+            HitKind::Keyword,
+        ));
+    }
+    if rl.is_empty() || rl == "start" {
+        for (w, b, desc) in [(25, 5, "classic Pomodoro"), (50, 10, "deep work"), (15, 3, "quick sprint")] {
+            let id = format!("pomo:start:{w}/{b}");
+            if hits.iter().any(|h| h.id == id) {
+                continue;
+            }
+            hits.push(Hit::new(id, format!("Start {w} / {b} min"), desc, 0.85, HitKind::Keyword));
+        }
+    } else if rl == "skip" {
+        hits.retain(|h| h.id == "pomo:skip");
+        if hits.is_empty() {
+            hits.push(Hit::new("pomo:err", "No active Pomodoro", "run /pomo to start one", 1.0, HitKind::Keyword));
+        }
+    } else if rl == "pause" || rl == "resume" || rl == "toggle" {
+        hits.retain(|h| h.id == "pomo:toggle");
+        if hits.is_empty() {
+            hits.push(Hit::new("pomo:toggle", "Start Pomodoro", "Win+Alt+P", 1.0, HitKind::Keyword));
+        }
+    } else if rl == "reset" {
+        hits.retain(|h| h.id == "pomo:reset");
+        if hits.is_empty() {
+            hits.push(Hit::new("pomo:err", "No active Pomodoro", "run /pomo to start one", 1.0, HitKind::Keyword));
+        }
+    } else if rl == "stop" || rl == "off" {
+        hits.retain(|h| h.id == "pomo:stop");
+        if hits.is_empty() {
+            hits.push(Hit::new("pomo:err", "No active Pomodoro", "nothing to stop", 1.0, HitKind::Keyword));
+        }
+    }
+    hits
+}
+
+fn timer_hits_for(snap: Option<crate::timer::TimerSnapshot>, rest: &str) -> Vec<Hit> {
+    let r = rest.trim();
+    if let Some((secs, label)) = crate::timer::parse_timer_args(r) {
+        let dur = crate::timer::format_mmss(secs);
+        let title = if label.is_empty() {
+            format!("Start timer  {dur}")
+        } else {
+            format!("Start timer  {dur}  —  {label}")
+        };
+        return vec![Hit::new(
+            format!("timer:start:{secs}:{label}"),
+            title,
+            "Enter starts countdown",
+            1.0,
+            HitKind::Keyword,
+        )];
+    }
+    let rl = r.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    if let Some(t) = snap {
+        let verb = if t.paused { "Resume" } else { "Pause" };
+        let name = if t.label.is_empty() { "Timer".into() } else { t.label.clone() };
+        hits.push(Hit::new(
+            "timer:toggle",
+            format!("{verb} {name}  {}", crate::timer::format_mmss(t.remaining_secs)),
+            if t.paused { "PAUSED" } else { "RUNNING" },
+            1.0,
+            HitKind::Keyword,
+        ));
+        hits.push(Hit::new("timer:add:60", "+1 minute", "extend countdown", 0.96, HitKind::Keyword));
+        hits.push(Hit::new("timer:add:300", "+5 minutes", "extend countdown", 0.95, HitKind::Keyword));
+        hits.push(Hit::new("timer:stop", "Stop timer", "cancel countdown", 0.94, HitKind::Keyword));
+    }
+    if rl == "stop" || rl == "off" || rl == "cancel" {
+        hits.retain(|h| h.id == "timer:stop");
+        if hits.is_empty() {
+            hits.push(Hit::new("timer:err", "No active timer", "example: /timer 5m tea", 1.0, HitKind::Keyword));
+        }
+        return hits;
+    }
+    if rl == "pause" || rl == "resume" || rl == "toggle" {
+        hits.retain(|h| h.id == "timer:toggle");
+        if hits.is_empty() {
+            hits.push(Hit::new("timer:err", "No active timer", "example: /timer 5m tea", 1.0, HitKind::Keyword));
+        }
+        return hits;
+    }
+    if !r.is_empty() {
+        return vec![Hit::new(
+            "timer:err",
+            "Usage: /timer 5m [label]",
+            "Examples: /timer 90s  ·  /timer 1h30m deploy  ·  /timer 2:30",
+            1.0,
+            HitKind::Keyword,
+        )];
+    }
+    for (secs, label) in [(60u64, "1 min"), (300, "5 min"), (600, "10 min"), (900, "15 min"), (1800, "30 min")] {
+        hits.push(Hit::new(
+            format!("timer:start:{secs}:"),
+            format!("Start {label} timer"),
+            "or type /timer 5m tea",
+            0.85,
+            HitKind::Keyword,
+        ));
+    }
+    hits
+}
+
+fn zoom_hits_for(active: bool, rest: &str) -> Vec<Hit> {
+    if let Some(cmd) = crate::zoom::parse_zoom_rest(rest) {
+        let (id, title, sub) = match cmd {
+            crate::zoom::ZoomCmd::Screen { factor, live: false } => (
+                format!("zoom:screen:{factor}"),
+                format!("Zoom screen  ({factor:.2}×)"),
+                "wheel zoom · L live · D draw · C copy · Esc exit".to_string(),
+            ),
+            crate::zoom::ZoomCmd::Screen { factor, live: true } => (
+                format!("zoom:live:{factor}"),
+                format!("Live zoom  ({factor:.2}×)"),
+                "real-time refresh · D draw · Esc exit".to_string(),
+            ),
+            crate::zoom::ZoomCmd::Loupe { factor } => (
+                format!("zoom:loupe:{factor}"),
+                format!("Cursor loupe  ({factor:.0}×)"),
+                "click-through lens + #RRGGBB picker · Ctrl+Alt+2".to_string(),
+            ),
+            crate::zoom::ZoomCmd::PickColor => (
+                "zoom:pick".into(),
+                "Copy color under cursor (#HEX)".into(),
+                "samples pixel and copies to clipboard".into(),
+            ),
+            crate::zoom::ZoomCmd::Stop => (
+                "zoom:stop".into(),
+                "Stop zoom / loupe".into(),
+                "close overlay and free memory".into(),
+            ),
+        };
+        return vec![Hit::new(id, title, sub, 1.0, HitKind::Keyword)];
+    }
+    if !rest.trim().is_empty() {
+        return vec![Hit::new(
+            "zoom:err",
+            "Usage: /zoom [2x | live | loupe [4] | pick | stop]",
+            "Ctrl+Alt+1 zoom  ·  Ctrl+Alt+2 loupe",
+            1.0,
+            HitKind::Keyword,
+        )];
+    }
+    let mut hits = Vec::new();
+    if active {
+        hits.push(Hit::new(
+            "zoom:stop",
+            "Stop zoom / loupe",
+            "close active magnifier",
+            1.0,
+            HitKind::Keyword,
+        ));
+    }
+    hits.push(Hit::new(
+        "zoom:screen:2",
+        "Zoom screen  (2×)",
+        "Ctrl+Alt+1  ·  wheel zoom · D draw · L live · C copy",
+        0.96,
+        HitKind::Keyword,
+    ));
+    hits.push(Hit::new(
+        "zoom:live:2",
+        "Live zoom  (2×)",
+        "real-time screen magnifier · Esc exit",
+        0.94,
+        HitKind::Keyword,
+    ));
+    hits.push(Hit::new(
+        "zoom:loupe:4",
+        "Cursor loupe + color picker  (4×)",
+        "Ctrl+Alt+2  ·  click-through pixel lens",
+        0.92,
+        HitKind::Keyword,
+    ));
+    hits.push(Hit::new(
+        "zoom:pick",
+        "Copy color under cursor (#HEX)",
+        "samples pixel to clipboard",
+        0.90,
+        HitKind::Keyword,
+    ));
+    hits
+}
+
 fn command_hits() -> Vec<Hit> {
     [
         ("/todo", Some('t'), "Tasks", HitKind::Todo),
@@ -694,6 +928,9 @@ fn command_hits() -> Vec<Hit> {
         ("/shot", Some('s'), "Region, window, or page", HitKind::Shot),
         ("/rec", Some('r'), "Screen or region video", HitKind::Keyword),
         ("/win", Some('w'), "Pin on top & opacity", HitKind::Window),
+        ("/pomo", Some('p'), "Pomodoro focus counter", HitKind::Keyword),
+        ("/timer", None, "Countdown timer", HitKind::Keyword),
+        ("/zoom", Some('z'), "Screen zoom, draw & loupe", HitKind::Keyword),
         ("/awake", None, "Keep screen awake", HitKind::Keyword),
         ("/settings", None, "Shortcuts, todos, hotkeys", HitKind::Keyword),
     ]
@@ -735,6 +972,9 @@ pub fn row_detail(h: &Hit) -> String {
     if h.id.starts_with("cmd:")
         || h.id.starts_with("rec:")
         || h.id.starts_with("reco:")
+        || h.id.starts_with("pomo:")
+        || h.id.starts_with("timer:")
+        || h.id.starts_with("zoom:")
         || h.kind == HitKind::Window
     {
         return sub.to_string();
@@ -1410,6 +1650,15 @@ pub fn blade_footer(q: &str, composing: bool) -> Option<&'static str> {
         Some("pin" | "top" | "aot") => Some("↵ toggle always on top    esc back"),
         Some("alpha" | "opacity" | "op") => {
             Some("↵ apply opacity    /alpha 20..100 | ±N | reset    esc back")
+        }
+        Some("pomo" | "pomodoro" | "p") => {
+            Some("↵ start/action    /pomo 50/10    win+alt+p toggle    esc back")
+        }
+        Some("timer" | "tm" | "countdown") => {
+            Some("↵ start/action    /timer 5m tea    esc back")
+        }
+        Some("zoom" | "z" | "mag" | "loupe") => {
+            Some("↵ launch    ctrl+alt+1 zoom    ctrl+alt+2 loupe    esc back")
         }
         Some(_) => Some("esc back"),
         None => Some("↵ open/browse    shift+↵ explorer    esc hide    ↑↓ select"),
@@ -2340,5 +2589,26 @@ mod tests {
             "{path}"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pomo_timer_and_zoom_hits() {
+        let ph = pomo_hits_for(None, "");
+        assert!(ph[0].id.starts_with("pomo:start:"));
+        let custom = pomo_hits_for(None, "50/10");
+        assert_eq!(custom[0].id, "pomo:start:50/10");
+
+        let th = timer_hits_for(None, "5m tea");
+        assert_eq!(th[0].id, "timer:start:300:tea");
+        assert_eq!(timer_hits_for(None, "").len(), 5);
+        assert_eq!(timer_hits_for(None, "nope")[0].id, "timer:err");
+
+        let zh = zoom_hits_for(false, "");
+        assert_eq!(zh[0].id, "zoom:screen:2");
+        assert_eq!(zoom_hits_for(true, "")[0].id, "zoom:stop");
+        assert_eq!(zoom_hits_for(false, "loupe 6")[0].id, "zoom:loupe:6");
+        assert!(!row_detail(&ph[0]).starts_with("keyword "));
+        assert!(!row_detail(&th[0]).starts_with("keyword "));
+        assert!(!row_detail(&zh[0]).starts_with("keyword "));
     }
 }
