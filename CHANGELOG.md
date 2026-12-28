@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.9 — 2026-11-26
+
+### Screen recording (`/rec`)
+- `/rec` lists Record full screen, Record region, and Stop recording. **Ctrl+Alt+R** toggles full-screen recording (`rec_hotkey`)
+- Region mode is a drag-to-select overlay. Capture and H.264 encode run on a worker thread (Desktop Duplication + Media Foundation), so the prompt stays responsive
+- A corner dot and a red tray icon show while recording. Click the dot, use the tray menu, `/rec` stop, or the hotkey to stop
+- A thin red border outlines the recorded region, just outside the captured pixels (on the monitor edge for full screen). The border is click-through, and both it and the dot are excluded from the capture
+- Saves `%USERPROFILE%\Videos\Katana\Katana-YYYYMMDD-HHMMSS.mp4`, then a toast plus Open file and Open folder rows
+- System audio (WASAPI loopback) and the default microphone are off unless `rec_audio_system` / `rec_audio_mic` are set. `rec_fps` defaults to 30 (clamped to 1–60). `rec_output_dir` overrides the folder
+- One monitor at a time. The mouse cursor is not drawn into the video
+
+### Launch
+- Fix: running commands like `>powershell` no longer freezes Katana. The command runs on its own thread. Console programs get their own console; GUI programs are detached. A missing program stays in the overlay as an error row
+
+## 0.3.8 — 2026-11-26
+
+### Files (`/f`)
+- File search indexes every file under each configured folder, including `.exe` and `target\release` build output. Extensions are not a filter
+- Skipped directories come from `index_skip_dirs` in `%APPDATA%\Katana\config.toml`. The defaults still skip `node_modules` and `.git`, and no longer skip `target` or `dist`
+- `index_dotfiles` (default true) and `index_max_depth` (default 24, clamped 1–64) control dotfiles and walk depth. An explicit empty skip list walks every directory name
+- A query like `kestrel.exe` ranks the exact filename above a folder or `kestrel.css` that only matches the stem
+
+## 0.3.7 — 2026-11-25
+
+### Recents
+- Enter remembers apps, files, folders, bookmarks, keyword lines (`g rust lifetimes`), `>` commands, URLs, and pasted clips. Newest first, capped at 50, in `%APPDATA%\Katana\recents.json`
+- An empty prompt lists them above the commands. Tab and Shift+Tab move through them; Delete forgets one
+- While typing, a matching recent ranks first and the rest of it shows in grey. Tab or → accepts it when the word is not a keyword prefix
+- A clip recent stores only the clipboard row id. Deleting that clip, or clearing history, drops it
+
+### Keywords
+- Tab still completes a keyword prefix (`you` → `youtube `). Tab again cycles matches; Shift+Tab goes back
+- Empty Tab still fills the last keyword when no recent is listed
+
 ## 0.3.6 — 2026-10-18
 
 ### Keywords

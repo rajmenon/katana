@@ -2,8 +2,8 @@
 
 use katana_clip::ClipStore;
 use katana_core::{
-    default_keywords, eval_calc, find_keyword, merge_hits, route, with_fuzzy_engine, FuzzyEngine,
-    Hit, HitKind, Query, Route,
+    default_keywords, eval_calc, find_keyword, merge_hits, prepend_recents, route,
+    with_fuzzy_engine, FuzzyEngine, Hit, HitKind, Query, RecentItem, Recents, Route, TYPEAHEAD_MAX,
 };
 use katana_index::NameIndex;
 use katana_todo::Store as TodoStore;
@@ -16,7 +16,8 @@ pub struct Engine {
     pub apps: Vec<AppEntry>,
     pub files: NameIndex,
     pub bookmarks: Vec<Bookmark>,
-    pub recents: Vec<Hit>,
+    /// Recently used apps, files, keywords, commands, and pasted clips.
+    pub recents: Recents,
     pub folder_hits: Vec<Hit>,
     pub win_snapshot: Option<Vec<crate::window_ops::WindowInfo>>,
     pub browse_cache: Option<(std::path::PathBuf, Vec<Hit>)>,
@@ -29,7 +30,7 @@ impl Engine {
             apps,
             files,
             bookmarks: Vec::new(),
-            recents: Vec::new(),
+            recents: Recents::default(),
             folder_hits: crate::launcher::well_known_folder_hits(),
             win_snapshot: None,
             browse_cache: None,
@@ -139,14 +140,19 @@ impl Engine {
     ) -> Vec<Hit> {
         match route {
             Route::Recents => {
-                if self.recents.is_empty() {
-                    command_hits()
-                } else {
-                    self.recents.clone()
-                }
+                let mut hits = self
+                    .recents
+                    .hits(HOME_RECENTS, |x| recent_still_there(x, clips));
+                hits.extend(command_hits());
+                hits
             }
             Route::Shortcuts { query } | Route::Launch { query } | Route::Apps { query } => {
-                launch_hits(self, query, limit)
+                let hits = launch_hits(self, query, limit);
+                let rec = self.recents.matches(query, TYPEAHEAD_MAX, |x| {
+                    matches!(x.kind, HitKind::Keyword | HitKind::App | HitKind::Shell)
+                        && recent_still_there(x, clips)
+                });
+                prepend_recents(rec, hits, limit)
             }
             Route::Calc { expr } => {
                 let title = match eval_calc(expr) {
@@ -172,13 +178,25 @@ impl Engine {
                         _ if kw.url.is_some() => "ctrl+v pastes the search".into(),
                         _ => String::new(),
                     };
-                    vec![Hit::new(
+                    let mut hits = vec![Hit::new(
                         format!("kw:{name}"),
                         kw.names[0].clone(),
                         hint,
                         1.0,
                         HitKind::Keyword,
-                    )]
+                    )];
+                    // Earlier runs of this keyword (`g rust`, `g rust lifetimes`) under the typed one.
+                    let typed = match arg {
+                        Some(a) if !a.is_empty() => format!("{name} {a}"),
+                        _ => name.clone(),
+                    };
+                    let rec = self.recents.matches(&typed, TYPEAHEAD_MAX, |x| {
+                        x.id.strip_prefix("run:").is_some_and(|t| {
+                            t != typed && t.to_lowercase().starts_with(&typed.to_lowercase())
+                        })
+                    });
+                    hits.extend(rec);
+                    hits
                 } else {
                     Vec::new()
                 }
@@ -209,7 +227,10 @@ impl Engine {
                     let score = refine_file_score(q, &f.name, &f.path, f.is_dir, f.modified, now);
                     hits.push(file_hit_with_score(f, score));
                 }
-                merge_hits(dedupe_by_path(hits, true), limit)
+                let rec = self.recents.matches(q, TYPEAHEAD_MAX, |x| {
+                    matches!(x.kind, HitKind::File | HitKind::App)
+                });
+                prepend_recents(rec, merge_hits(dedupe_by_path(hits, true), limit), limit)
             }
             Route::Clip { query } => {
                 let Some(store) = clips else {
@@ -229,34 +250,7 @@ impl Engine {
                 } else {
                     Vec::new()
                 };
-                hits.extend(items.into_iter().map(|c| {
-                    let image = c.kind == "image";
-                    let title = if image {
-                        match (c.width, c.height) {
-                            (Some(w), Some(h)) => format!("Image  {w}×{h}"),
-                            _ => "Image".into(),
-                        }
-                    } else {
-                        c.text.unwrap_or_else(|| format!("[{}]", c.kind))
-                    };
-                    Hit::new(
-                        format!("clip:{}", c.id),
-                        title,
-                        if c.pinned {
-                            if image {
-                                "pinned image".into()
-                            } else {
-                                "pinned".into()
-                            }
-                        } else if image {
-                            "image".into()
-                        } else {
-                            c.kind
-                        },
-                        1.0,
-                        HitKind::Clip,
-                    )
-                }));
+                hits.extend(items.into_iter().map(clip_hit));
                 hits
             }
             Route::Todo { rest } => {
@@ -357,6 +351,7 @@ impl Engine {
                 1.0,
                 HitKind::Keyword,
             )],
+            Route::Rec { action } => rec_hits(*action),
             Route::Shot { mode } => {
                 let title = match mode {
                     katana_core::ShotMode::Region => "Region  /sr",
@@ -427,10 +422,72 @@ impl Engine {
                     let score = refine_file_score(q_trim, &f.name, &f.path, f.is_dir, f.modified, now);
                     hits.push(file_hit_with_score(f, score));
                 }
-                merge_hits(dedupe_unified_hits(dedupe_by_path(hits, false)), limit)
+                // Type-ahead: things you used before jump to the top as you type.
+                let merged =
+                    merge_hits(dedupe_unified_hits(dedupe_by_path(hits, false)), limit);
+                let rec = self
+                    .recents
+                    .matches(q_trim, TYPEAHEAD_MAX, |x| recent_still_there(x, clips));
+                prepend_recents(rec, merged, limit)
             }
         }
     }
+
+    /// Ghost text after the prompt: the rest of the newest recent that starts with `raw`.
+    /// Only for plain search and keywords, not inside `/` blades.
+    pub fn completion(&self, raw: &str) -> Option<String> {
+        if raw.trim_start().starts_with('/') {
+            return None;
+        }
+        self.recents.completion(raw)
+    }
+}
+
+/// Recent rows shown on the home screen, above the command list.
+pub const HOME_RECENTS: usize = 12;
+
+/// A pasted clip that was deleted or trimmed from history is not offered again.
+fn recent_still_there(x: &RecentItem, clips: Option<&ClipStore>) -> bool {
+    if x.kind != HitKind::Clip {
+        return true;
+    }
+    let Some(id) = x.id.strip_prefix("clip:").and_then(|s| s.parse::<i64>().ok()) else {
+        return false;
+    };
+    match clips {
+        Some(store) => matches!(store.get(id), Ok(Some(_))),
+        None => false,
+    }
+}
+
+/// One clipboard history row.
+pub fn clip_hit(c: katana_clip::ClipItem) -> Hit {
+    let image = c.kind == "image";
+    let title = if image {
+        match (c.width, c.height) {
+            (Some(w), Some(h)) => format!("Image  {w}×{h}"),
+            _ => "Image".into(),
+        }
+    } else {
+        c.text.unwrap_or_else(|| format!("[{}]", c.kind))
+    };
+    Hit::new(
+        format!("clip:{}", c.id),
+        title,
+        if c.pinned {
+            if image {
+                "pinned image".into()
+            } else {
+                "pinned".into()
+            }
+        } else if image {
+            "image".into()
+        } else {
+            c.kind
+        },
+        1.0,
+        HitKind::Clip,
+    )
 }
 
 /// Mark the alias letter: `/todo` + `t` → `/[t]odo`.
@@ -601,11 +658,41 @@ fn bookmark_hit(b: &Bookmark, score: f32) -> Hit {
     )
 }
 
+fn rec_hits(action: katana_core::RecAction) -> Vec<Hit> {
+    let screen = Hit::new(
+        "rec:screen",
+        "Record full screen",
+        "H.264 MP4 · monitor under the cursor",
+        1.0,
+        HitKind::Keyword,
+    );
+    let region = Hit::new(
+        "rec:region",
+        "Record region",
+        "drag to select",
+        1.0,
+        HitKind::Keyword,
+    );
+    let stop_title = if crate::record::is_recording() {
+        "Stop recording  ●"
+    } else {
+        "Stop recording"
+    };
+    let stop = Hit::new("rec:stop", stop_title, "save the MP4", 1.0, HitKind::Keyword);
+    match action {
+        katana_core::RecAction::Menu => vec![screen, region, stop],
+        katana_core::RecAction::Screen => vec![screen],
+        katana_core::RecAction::Region => vec![region],
+        katana_core::RecAction::Stop => vec![stop],
+    }
+}
+
 fn command_hits() -> Vec<Hit> {
     [
         ("/todo", Some('t'), "Tasks", HitKind::Todo),
         ("/clip", Some('c'), "Clipboard history", HitKind::Clip),
         ("/shot", Some('s'), "Region, window, or page", HitKind::Shot),
+        ("/rec", Some('r'), "Screen or region video", HitKind::Keyword),
         ("/win", Some('w'), "Pin on top & opacity", HitKind::Window),
         ("/awake", None, "Keep screen awake", HitKind::Keyword),
         ("/settings", None, "Shortcuts, todos, hotkeys", HitKind::Keyword),
@@ -645,7 +732,11 @@ fn command_hits() -> Vec<Hit> {
 /// so the kind (`todo`, `keyword`, …) is not repeated in front of the description.
 pub fn row_detail(h: &Hit) -> String {
     let sub = h.subtitle.trim();
-    if h.id.starts_with("cmd:") || h.kind == HitKind::Window {
+    if h.id.starts_with("cmd:")
+        || h.id.starts_with("rec:")
+        || h.id.starts_with("reco:")
+        || h.kind == HitKind::Window
+    {
         return sub.to_string();
     }
     let kind = format!("{:?}", h.kind).to_ascii_lowercase();
@@ -901,9 +992,10 @@ pub fn window_hits_from(
     merge_hits(hits, limit)
 }
 
-/// File browser, clipboard history, todo list, and window list share wheel + scrollbar.
+/// File browser, clipboard history, todo list, window list, and home (recents + commands)
+/// share wheel + scrollbar.
 pub fn list_scroll_mode(q: &str) -> bool {
-    is_file_blade(q) || is_clip_blade(q) || todo_list_mode(q) || is_win_blade(q)
+    is_home_query(q) || is_file_blade(q) || is_clip_blade(q) || todo_list_mode(q) || is_win_blade(q)
 }
 
 /// Visible page size for scrollable lists (matches overlay MAX_ROWS / FILE_PAGE).
@@ -1299,6 +1391,7 @@ pub fn blade_footer(q: &str, composing: bool) -> Option<&'static str> {
         Some("shot" | "ss" | "s" | "sr" | "sw" | "sf") => {
             Some("↵ capture    /sr region    /sw window    /sf browser    esc back")
         }
+        Some("rec" | "record") => Some("↵ record or stop    esc back"),
         Some("f" | "file" | "files") => {
             if parse_browse_query(q).is_some() {
                 Some("↵ open/browse    shift+↵ explorer    ctrl+c copy path    esc up")
@@ -1939,7 +2032,8 @@ mod tests {
         assert!(list_scroll_mode("/f ") && list_scroll_mode("/clip") && list_scroll_mode("/todo"));
         assert!(list_scroll_mode("/win") && list_scroll_mode("/w code"));
         assert!(list_scroll_mode("/todo showall") && !list_scroll_mode("/todo add milk"));
-        assert!(!list_scroll_mode("") && !list_scroll_mode("/shot"));
+        assert!(list_scroll_mode(""), "home scrolls once recents push it past a page");
+        assert!(!list_scroll_mode("/shot"));
         assert_eq!(list_page("/clip"), FILE_PAGE);
         assert!(blade_footer("/todo", false).unwrap().contains("/ 0..100"));
     }
@@ -2214,5 +2308,37 @@ mod tests {
         assert_eq!(flt_hits[0].title, "beta_report.pdf");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn file_route_finds_exe_under_indexed_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "katana-f-exe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let release = root.join("kestrel").join("target").join("release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(root.join("kestrel").join("kestrel.css"), b"body{}").unwrap();
+        std::fs::write(release.join("kestrel.exe"), b"MZ").unwrap();
+        let idx = katana_index::walk_roots(std::slice::from_ref(&root));
+        let e = Engine::new(Vec::new(), idx);
+        let (route, hits) = e.search("/f kestrel.exe", None, None, 16);
+        assert!(matches!(route, Route::Files { .. }));
+        let exe = hits.iter().find(|h| h.title == "kestrel.exe");
+        assert!(
+            exe.is_some(),
+            "/f kestrel.exe must list the binary, not only the folder and css: {hits:?}"
+        );
+        let path = launch_path(exe.unwrap()).unwrap();
+        assert!(
+            path.replace('\\', "/")
+                .to_ascii_lowercase()
+                .contains("target/release/kestrel.exe"),
+            "{path}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

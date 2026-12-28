@@ -42,12 +42,12 @@ mod win {
     use windows::core::w;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
-        POINT, RECT, WPARAM,
+        POINT, RECT, SIZE, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-        FillRect, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC, SaveDC,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse,
+        EndPaint, FillRect, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, RestoreDC, SaveDC,
         SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, SetWindowRgn, TextOutW,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS,
         DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
@@ -64,13 +64,16 @@ mod win {
         PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
         SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
         CS_VREDRAW,
-        HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_STRING, MSG, PM_REMOVE, SM_CXSCREEN,
-        SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+        HWND_TOPMOST, HTTRANSPARENT, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_STRING, MSG, PM_REMOVE,
+        SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOW, SW_SHOWNOACTIVATE,
         TPM_BOTTOMALIGN,
         TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLIPBOARDUPDATE, WM_COMMAND,
         KillTimer, SetTimer, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-        WM_PAINT, WM_TIMER, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const HOT_PALETTE: i32 = 1;
@@ -80,11 +83,13 @@ mod win {
     const HOT_SHOT_LAST: i32 = 5;
     const HOT_CLIP: i32 = 6;
     const HOT_FILES: i32 = 7;
-    const HOT_PIN: i32 = 8;
-    const HOT_ALPHA_DOWN: i32 = 9;
-    const HOT_ALPHA_UP: i32 = 10;
+    const HOT_REC: i32 = 8;
+    const HOT_PIN: i32 = 9;
+    const HOT_ALPHA_DOWN: i32 = 10;
+    const HOT_ALPHA_UP: i32 = 11;
     const TRAY_CB: u32 = 0x8001;
     const WM_WAKE: u32 = 0x8002;
+    const WM_SHELL_DONE: u32 = 0x8003;
     const MENU_SHOW: usize = 1001;
     const MENU_QUIT: usize = 1002;
     const MENU_KW: usize = 1003;
@@ -92,8 +97,10 @@ mod win {
     const MENU_SET: usize = 1005;
     const MENU_SHOTS: usize = 1006;
     const MENU_AWAKE: usize = 1007;
-    const MENU_WIN: usize = 1008;
-    const MENU_WIN_RESET: usize = 1009;
+    const MENU_REC_STOP: usize = 1008;
+    const MENU_RECS: usize = 1009;
+    const MENU_WIN: usize = 1010;
+    const MENU_WIN_RESET: usize = 1011;
     const VK_ESCAPE: u16 = 0x1B;
     const VK_RETURN: u16 = 0x0D;
     const VK_BACK: u16 = 0x08;
@@ -102,6 +109,7 @@ mod win {
     const VK_DELETE: u16 = 0x2E;
     const VK_LEFT: u16 = 0x25;
     const VK_RIGHT: u16 = 0x27;
+    const VK_TAB: u16 = 0x09;
     const VK_HOME: u16 = 0x24;
     const VK_END: u16 = 0x23;
     const VK_PRIOR: u16 = 0x21;
@@ -113,7 +121,6 @@ mod win {
     const VK_0: u16 = 0x30;
     const VK_NUMPAD0: u16 = 0x60;
     const VK_INSERT: u16 = 0x2D;
-    const VK_TAB: u16 = 0x09;
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSCHAR: u32 = 0x0106;
 
@@ -340,6 +347,14 @@ mod win {
                 show(hwnd);
                 LRESULT(0)
             }
+            m if m == WM_SHELL_DONE => {
+                let ptr = l.0 as *mut ShellDone;
+                if !ptr.is_null() {
+                    let done = Box::from_raw(ptr);
+                    finish_shell_message(hwnd, done.cmdline, done.result);
+                }
+                LRESULT(0)
+            }
             WM_PAINT => {
                 paint(hwnd);
                 LRESULT(0)
@@ -493,7 +508,7 @@ mod win {
                 if vk == VK_TAB && !ctrl_down() {
                     if let Ok(mut g) = STATE.lock() {
                         if let Some(ln) = g.as_mut() {
-                            let _ = ln.tab_complete(shift_down());
+                            ln.handle_tab(shift_down());
                         }
                     }
                     relayout(hwnd);
@@ -577,9 +592,14 @@ mod win {
                             .ok()
                             .and_then(|mut g| {
                                 g.as_mut().map(|ln| {
-                                    let prev = ln.caret;
-                                    ln.move_caret(1);
-                                    ln.caret != prev
+                                    // → at the end takes the ghost completion, like a shell.
+                                    if ln.accept_completion() {
+                                        true
+                                    } else {
+                                        let prev = ln.caret;
+                                        ln.move_caret(1);
+                                        ln.caret != prev
+                                    }
                                 })
                             })
                             .unwrap_or(false);
@@ -720,9 +740,16 @@ mod win {
                                 }
                             }
                             relayout(hwnd);
-                        } else if let Ok(mut g) = STATE.lock() {
-                            if let Some(ln) = g.as_mut() {
-                                ln.delete_at_caret();
+                        } else {
+                            // Drop the lock before relayout, which takes it again.
+                            if let Ok(mut g) = STATE.lock() {
+                                if let Some(ln) = g.as_mut() {
+                                    // Delete on a recent row with an empty prompt forgets it.
+                                    let home = crate::search::is_home_query(&ln.query);
+                                    if !(home && ln.forget_selected_recent()) {
+                                        ln.delete_at_caret();
+                                    }
+                                }
                             }
                             relayout(hwnd);
                         }
@@ -823,6 +850,13 @@ mod win {
                     HOT_PALETTE => toggle(hwnd),
                     HOT_CLIP => show_blade(hwnd, "/clip"),
                     HOT_FILES => show_blade(hwnd, "/f "),
+                    HOT_REC => {
+                        if crate::record::is_recording() {
+                            crate::record::request_stop();
+                        } else {
+                            begin_recording(hwnd, katana_core::RecAction::Screen);
+                        }
+                    }
                     HOT_SHOT_REGION => run_shot(hwnd, ShotMode::Region),
                     HOT_SHOT_WIN => run_shot(hwnd, ShotMode::Window),
                     HOT_SHOT_SCREEN => run_shot(hwnd, ShotMode::Screen),
@@ -866,6 +900,8 @@ mod win {
                             &format!("Reset {n} window{}", if n == 1 { "" } else { "s" }),
                         );
                     }
+                    MENU_REC_STOP => crate::record::request_stop(),
+                    MENU_RECS => open_rec_folder(),
                     MENU_QUIT => {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -877,7 +913,40 @@ mod win {
                 ingest_clipboard(12);
                 LRESULT(0)
             }
+            m if m == crate::record::WM_REC_BEGAN => {
+                if let Some(ev) = crate::record::pop_event() {
+                    set_recording_chrome(hwnd, true);
+                    let (x, y, w, h) = ev.bounds;
+                    if w > 1 && h > 1 {
+                        show_rec_outline(x, y, w, h);
+                    }
+                }
+                LRESULT(0)
+            }
+            m if m == crate::record::WM_REC_DONE => {
+                if let Some(ev) = crate::record::pop_event() {
+                    if ev.kind == crate::record::RecEventKind::Saved {
+                        present_saved(hwnd, &ev.path, &ev.detail);
+                    }
+                }
+                LRESULT(0)
+            }
+            m if m == crate::record::WM_REC_FAIL => {
+                set_recording_chrome(hwnd, false);
+                if let Some(ev) = crate::record::pop_event() {
+                    if ev.kind == crate::record::RecEventKind::Failed
+                        && !ev.detail.is_empty()
+                        && ev.detail != "cancelled"
+                    {
+                        tray_info(hwnd, "Recording failed", &ev.detail);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
+                crate::record::request_stop();
+                hide_rec_dot();
+                hide_rec_outline();
                 remove_tray(hwnd);
                 for id in [
                     HOT_PALETTE,
@@ -887,6 +956,7 @@ mod win {
                     HOT_SHOT_LAST,
                     HOT_CLIP,
                     HOT_FILES,
+                    HOT_REC,
                     HOT_PIN,
                     HOT_ALPHA_DOWN,
                     HOT_ALPHA_UP,
@@ -1020,7 +1090,7 @@ mod win {
                     let preview = sel
                         .map(crate::search::clip_hit_is_image)
                         .unwrap_or(false);
-                    let footer = crate::search::blade_footer(&l.query, l.composing()).is_some();
+                    let footer = l.footer().is_some();
                     (
                         l.hits.len(),
                         crate::search::is_file_blade(&l.query),
@@ -1271,6 +1341,429 @@ mod win {
         }
     }
 
+    static REC_DOT: AtomicIsize = AtomicIsize::new(0);
+    static REC_ICON: AtomicIsize = AtomicIsize::new(0);
+    static REC_OUTLINE: AtomicIsize = AtomicIsize::new(0);
+
+    fn exclude_from_capture(hwnd: HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        unsafe {
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+
+    fn set_recording_chrome(hwnd: HWND, on: bool) {
+        if on {
+            show_rec_dot();
+            set_tray_icon(hwnd, recording_icon());
+        } else {
+            hide_rec_dot();
+            hide_rec_outline();
+            set_tray_icon(hwnd, load_app_icon());
+        }
+        refresh_tray_tip(hwnd);
+    }
+
+    fn show_rec_dot() {
+        if REC_DOT.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        unsafe {
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
+            let class = w!("KatanaRecDot");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(dot_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let cx = GetSystemMetrics(SM_CXSCREEN);
+            let Ok(dot) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                class,
+                w!("Recording — click to stop"),
+                WS_POPUP,
+                cx - 36,
+                16,
+                18,
+                18,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetLayeredWindowAttributes, LWA_COLORKEY,
+            };
+            let _ = SetLayeredWindowAttributes(dot, COLORREF(0x00FF00FF), 0, LWA_COLORKEY);
+            exclude_from_capture(dot);
+            REC_DOT.store(dot.0 as isize, Ordering::SeqCst);
+            let _ = ShowWindow(dot, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    fn hide_rec_dot() {
+        let h = REC_DOT.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(h as *mut _));
+            }
+        }
+    }
+
+    fn show_rec_outline(cap_x: i32, cap_y: i32, cap_w: i32, cap_h: i32) {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, DeleteDC, GetDC, ReleaseDC, AC_SRC_ALPHA,
+            AC_SRC_OVER, BLENDFUNCTION,
+        };
+            use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
+        hide_rec_outline();
+        unsafe {
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            let frame = crate::record::outline_geometry(cap_x, cap_y, cap_w, cap_h, vx, vy, vw, vh);
+            if frame.w < 4 || frame.h < 4 || frame.w > 16_000 || frame.h > 16_000 {
+                return;
+            }
+            let Ok(hinst) = GetModuleHandleW(None) else {
+                return;
+            };
+            let class = w!("KatanaRecOutline");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(outline_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TRANSPARENT
+                    | WS_EX_LAYERED
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOPMOST,
+                class,
+                w!("Katana recording"),
+                WS_POPUP,
+                frame.x,
+                frame.y,
+                frame.w,
+                frame.h,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            exclude_from_capture(hwnd);
+            let pixels = outline_bitmap(&frame);
+            let screen = GetDC(HWND(std::ptr::null_mut()));
+            let mem = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: frame.w,
+                    biHeight: -frame.h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0 as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+            if !bits.is_null() && !pixels.is_empty() {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+            }
+            let old = SelectObject(mem, bmp);
+            let dst = POINT { x: frame.x, y: frame.y };
+            let size = SIZE { cx: frame.w, cy: frame.h };
+            let src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen,
+                Some(&dst),
+                Some(&size),
+                mem,
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            SelectObject(mem, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(HWND(std::ptr::null_mut()), screen);
+            REC_OUTLINE.store(hwnd.0 as isize, Ordering::SeqCst);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                frame.x,
+                frame.y,
+                frame.w,
+                frame.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+
+    fn outline_bitmap(frame: &crate::record::Outline) -> Vec<u8> {
+        let w = frame.w as usize;
+        let h = frame.h as usize;
+        let mut buf = vec![0u8; w * h * 4];
+        let pad = crate::record::OUTLINE_RED + crate::record::OUTLINE_DIM;
+        let x0 = (frame.hole_x - pad).max(0);
+        let y0 = (frame.hole_y - pad).max(0);
+        let x1 = (frame.hole_x + frame.hole_w + pad).min(frame.w);
+        let y1 = (frame.hole_y + frame.hole_h + pad).min(frame.h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = crate::record::outline_pixel(
+                    x,
+                    y,
+                    frame.hole_x,
+                    frame.hole_y,
+                    frame.hole_w,
+                    frame.hole_h,
+                );
+                if px[3] == 0 {
+                    continue;
+                }
+                let i = (y as usize * w + x as usize) * 4;
+                buf[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        buf
+    }
+
+    fn hide_rec_outline() {
+        let h = REC_OUTLINE.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            unsafe {
+                let _ = DestroyWindow(HWND(h as *mut _));
+            }
+        }
+    }
+
+    unsafe extern "system" fn outline_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            m if m == WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_DESTROY => {
+                REC_OUTLINE.store(0, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
+    unsafe extern "system" fn dot_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            WM_LBUTTONUP => {
+                crate::record::request_stop();
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let bg = CreateSolidBrush(COLORREF(0x00FF00FF));
+                let area = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 18,
+                    bottom: 18,
+                };
+                FillRect(hdc, &area, bg);
+                let _ = DeleteObject(bg);
+                let pen = CreatePen(PS_SOLID, 2, COLORREF(0x00F4F4F5));
+                let brush = CreateSolidBrush(COLORREF(0x00481DE1));
+                let old_pen = SelectObject(hdc, pen);
+                let old_brush = SelectObject(hdc, brush);
+                let _ = Ellipse(hdc, 1, 1, 17, 17);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_brush);
+                let _ = DeleteObject(pen);
+                let _ = DeleteObject(brush);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                REC_DOT.store(0, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
+    fn recording_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+        use windows::Win32::Graphics::Gdi::{
+            CreateBitmap, CreateDIBSection, GetDC, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO, HICON};
+        let existing = REC_ICON.load(Ordering::SeqCst);
+        if existing != 0 {
+            return HICON(existing as *mut _);
+        }
+        unsafe {
+            let mut pixels = vec![0u8; 16 * 16 * 4];
+            for y in 0..16 {
+                for x in 0..16 {
+                    let dx = x as i32 - 7;
+                    let dy = y as i32 - 7;
+                    if dx * dx + dy * dy <= 30 {
+                        let i = (y * 16 + x) * 4;
+                        pixels[i] = 0x48;
+                        pixels[i + 1] = 0x1D;
+                        pixels[i + 2] = 0xE1;
+                        pixels[i + 3] = 255;
+                    }
+                }
+            }
+            let screen = GetDC(HWND(std::ptr::null_mut()));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 16,
+                    biHeight: -16,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0 as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let color = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                .unwrap_or_default();
+            if !bits.is_null() {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast(), pixels.len());
+            }
+            let mask_bits = [0u8; 32];
+            let mask = CreateBitmap(16, 16, 1, 1, Some(mask_bits.as_ptr().cast()));
+            let icon = CreateIconIndirect(&ICONINFO {
+                fIcon: windows::Win32::Foundation::BOOL(1),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask,
+                hbmColor: color,
+            })
+            .unwrap_or_else(|_| load_app_icon());
+            let _ = DeleteObject(color);
+            let _ = DeleteObject(mask);
+            ReleaseDC(HWND(std::ptr::null_mut()), screen);
+            if !icon.0.is_null() {
+                REC_ICON.store(icon.0 as isize, Ordering::SeqCst);
+            }
+            icon
+        }
+    }
+
+    fn set_tray_icon(hwnd: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HICON) {
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIM_MODIFY, NOTIFYICONDATAW,
+        };
+        unsafe {
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = 1;
+            nid.uFlags = NIF_ICON;
+            nid.hIcon = icon;
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
+    fn begin_recording(hwnd: HWND, action: katana_core::RecAction) {
+        use katana_core::RecAction;
+        match action {
+            RecAction::Menu => {}
+            RecAction::Stop => {
+                hide(hwnd);
+                if crate::record::is_recording() {
+                    crate::record::request_stop();
+                } else {
+                    tray_info(hwnd, "Katana", "Not recording");
+                }
+            }
+            RecAction::Screen | RecAction::Region => {
+                hide(hwnd);
+                if crate::record::is_recording() {
+                    tray_info(hwnd, "Katana", "Already recording — stop it first");
+                    return;
+                }
+                let settings = crate::persist::Settings::load(&crate::persist::settings_path());
+                let job = crate::record::RecJob {
+                    fps: settings.rec_fps,
+                    system_audio: settings.rec_audio_system,
+                    mic: settings.rec_audio_mic,
+                    output_dir: crate::persist::rec_dir_from_setting(&settings.rec_output_dir),
+                    pick_region: action == RecAction::Region,
+                };
+                if let Err(e) = crate::record::start(hwnd, job) {
+                    tray_info(hwnd, "Recording failed", &e);
+                }
+            }
+        }
+    }
+
+    fn present_saved(hwnd: HWND, path: &std::path::Path, detail: &str) {
+        set_recording_chrome(hwnd, false);
+        if let Ok(mut g) = super::LAST_SHOT.lock() {
+            *g = Some(path.to_path_buf());
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let line = if detail.is_empty() {
+            format!("{name}\nOpen file  ·  Open folder")
+        } else {
+            format!("{name}\n{detail}\nOpen file  ·  Open folder")
+        };
+        tray_info(hwnd, "Recording saved", &line);
+        let dir = path.parent().unwrap_or(path);
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(ln) = g.as_mut() {
+                ln.offer_recording(path, dir);
+            }
+        }
+        VISIBLE.store(true, Ordering::SeqCst);
+        relayout(hwnd);
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    fn open_rec_folder() {
+        let settings = crate::persist::Settings::load(&crate::persist::settings_path());
+        let dir = crate::persist::rec_dir_from_setting(&settings.rec_output_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = crate::exec::open_in_shell(&dir);
+    }
+
     fn tray_info(hwnd: HWND, title: &str, text: &str) {
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIM_MODIFY, NOTIFYICONDATAW,
@@ -1342,6 +1835,7 @@ mod win {
         };
         match out {
             Outcome::NeedCapture(mode) => run_shot(hwnd, mode),
+            Outcome::NeedRecord(action) => begin_recording(hwnd, action),
             Outcome::OpenStudio(tab) => {
                 hide(hwnd);
                 crate::editors::open_studio(tab);
@@ -1372,17 +1866,88 @@ mod win {
                 refresh_tray_tip(hwnd);
                 relayout(hwnd);
             }
-            Outcome::CmdFailed { exit, cmdline } => {
+            Outcome::CmdFailed { message } => {
                 blink_fail(hwnd);
-                tray_info(
-                    hwnd,
-                    "Command failed",
-                    &crate::exec::cmd_failed_label(exit, &cmdline),
-                );
+                tray_info(hwnd, "Command failed", &message);
                 relayout(hwnd);
+            }
+            Outcome::PendingShell { cmdline, admin } => {
+                // Return to the message loop. The spawn thread posts WM_SHELL_DONE.
+                begin_shell(hwnd, cmdline, admin);
             }
         }
         Ok(())
+    }
+
+    struct ShellDone {
+        cmdline: String,
+        result: Result<(), String>,
+    }
+
+    fn begin_shell(hwnd: HWND, cmdline: String, admin: bool) {
+        if admin {
+            let result = crate::exec::spawn_shell_here(&cmdline, true);
+            finish_shell_message(hwnd, cmdline, result);
+            return;
+        }
+        let hwnd_bits = hwnd.0 as isize;
+        let cmd_for_err = cmdline.clone();
+        let spawned = std::thread::Builder::new()
+            .name("katana-spawn".into())
+            .spawn(move || {
+                let result = crate::exec::spawn_shell_here(&cmdline, false);
+                let done = Box::new(ShellDone { cmdline, result });
+                let raw = Box::into_raw(done);
+                let posted = unsafe {
+                    PostMessageW(
+                        HWND(hwnd_bits as *mut _),
+                        WM_SHELL_DONE,
+                        WPARAM(0),
+                        LPARAM(raw as isize),
+                    )
+                };
+                if posted.is_err() {
+                    drop(unsafe { Box::from_raw(raw) });
+                }
+            });
+        if spawned.is_err() {
+            finish_shell_message(
+                hwnd,
+                cmd_for_err,
+                Err("couldn't start the launcher thread".into()),
+            );
+        }
+    }
+
+    fn finish_shell_message(hwnd: HWND, cmdline: String, result: Result<(), String>) {
+        let outcome = {
+            let Ok(mut g) = STATE.lock() else {
+                return;
+            };
+            let Some(ln) = g.as_mut() else {
+                return;
+            };
+            ln.settle_shell(&cmdline, result, true)
+        };
+        match outcome {
+            Outcome::Ran(_) => hide(hwnd),
+            Outcome::CmdFailed { message } => {
+                let row = STATE
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .and_then(|ln| ln.hits.first().map(|h| h.id == "err:shell"))
+                    })
+                    .unwrap_or(false);
+                tray_info(hwnd, "Command failed", &message);
+                if row {
+                    blink_fail(hwnd);
+                    relayout(hwnd);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn blink_fail(hwnd: HWND) {
@@ -1658,18 +2223,7 @@ mod win {
         let (font, small) = (tools.font, tools.small);
         let old_f = SelectObject(hdc, font);
 
-        let (
-            q,
-            prompt,
-            rows,
-            sel,
-            composing,
-            file_sort,
-            file_desc,
-            file_scroll,
-            caret_i,
-            icon_hints,
-        ) = {
+        let (q, prompt, rows, sel, file_sort, file_desc, file_scroll, caret_i, icon_hints, ghost, footer) = {
             let g = STATE.lock().ok();
             match g.as_ref().and_then(|x| x.as_ref()) {
                 Some(ln) => {
@@ -1731,12 +2285,13 @@ mod win {
                         ln.prompt_text(),
                         ln.hits.clone(),
                         ln.selected,
-                        ln.composing(),
                         ln.file_sort,
                         ln.file_sort_desc,
                         ln.file_scroll,
                         ln.prompt_caret_index(),
                         hints,
+                        ln.inline_completion(),
+                        ln.footer(),
                     )
                 }
                 None => (
@@ -1744,12 +2299,13 @@ mod win {
                     String::new(),
                     Vec::new(),
                     0,
-                    false,
                     crate::search::FileSort::Score,
                     false,
                     0,
                     0,
                     Vec::new(),
+                    None,
+                    None,
                 ),
             }
         };
@@ -1769,6 +2325,13 @@ mod win {
         let _ = IntersectClipRect(hdc, pad_l, 8, rc.right - pad_r, H_BAR);
         let wide: Vec<u16> = shown_prompt.encode_utf16().collect();
         let _ = TextOutW(hdc, x0, 18, &wide);
+        if let (false, Some(g)) = (empty, ghost.as_deref()) {
+            // Type-ahead from history, dimmed after the caret (Tab / → accepts).
+            SetTextColor(hdc, COLORREF(MUTED));
+            let gw: Vec<u16> = g.encode_utf16().collect();
+            let _ = TextOutW(hdc, x0 + text_px(hdc, shown_prompt), 18, &gw);
+            SetTextColor(hdc, COLORREF(TEXT));
+        }
         if !empty {
             let cx = (x0 + caret_px).clamp(pad_l, rc.right - pad_r - 2);
             let caret_rc = RECT {
@@ -2007,7 +2570,7 @@ mod win {
                 + shown as i32 * row_h
                 + 6
                 + if file_mode { 20 } else { 0 };
-            if let Some(foot) = crate::search::blade_footer(&q, composing) {
+            if let Some(foot) = footer.as_deref() {
                 let foot: Vec<u16> = foot.encode_utf16().collect();
                 let _ = TextOutW(hdc, 20, foot_y, &foot);
             }
@@ -2164,7 +2727,9 @@ mod win {
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_TIP;
-            let tip = if crate::keepawake::is_on() {
+            let tip = if crate::record::is_recording() {
+                "Katana — recording · click the dot to stop\0"
+            } else if crate::keepawake::is_on() {
                 "Katana — screen awake\0"
             } else {
                 "Katana — Alt+Space · Win+Alt+C clip · Win+Alt+Space files\0"
@@ -2207,6 +2772,9 @@ mod win {
                 w!("Keep screen awake")
             };
             let _ = AppendMenuW(menu, awake_flags, MENU_AWAKE, awake_label);
+            if crate::record::is_recording() {
+                let _ = AppendMenuW(menu, MF_STRING, MENU_REC_STOP, w!("Stop recording"));
+            }
             let _ = AppendMenuW(menu, MF_STRING, MENU_WIN, w!("Windows (pin / opacity)…"));
             let modified = crate::window_ops::modified_count();
             if modified > 0 {
@@ -2226,6 +2794,7 @@ mod win {
             let _ = AppendMenuW(menu, MF_STRING, MENU_TODO, w!("Edit todos…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SET, w!("Settings…"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SHOTS, w!("Open screenshots folder"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_RECS, w!("Open recordings folder"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, w!("Quit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -2443,6 +3012,12 @@ mod win {
                 &settings.files_hotkey,
                 MOD_WIN | MOD_ALT,
                 0x20,
+            );
+            reg(
+                HOT_REC,
+                &settings.rec_hotkey,
+                MOD_CONTROL | MOD_ALT,
+                b'R' as u32,
             );
             reg_opt(
                 HOT_PIN,

@@ -2,8 +2,8 @@
 
 use katana_clip::ClipStore;
 use katana_core::{
-    find_keyword, keyword_complete_stem, keyword_completions, parse_shot_rest, resolve_keyword,
-    Hit, ResolvedAction, Route, ShotMode,
+    find_keyword, is_recent_hit, keyword_complete_stem, keyword_completions, parse_shot_rest,
+    resolve_keyword, Hit, HitKind, RecAction, ResolvedAction, Route, ShotMode,
 };
 use katana_index::NameIndex;
 use katana_shot::{dib_from_bgra, png_from_bgra, PhysRect};
@@ -21,6 +21,7 @@ pub enum Outcome {
     Shot { width: u32, height: u32, png_len: usize, dib_len: usize },
     Listed(Vec<Hit>),
     NeedCapture(ShotMode),
+    NeedRecord(RecAction),
     OpenStudio(&'static str),
     /// Clipboard already set; UI restores the previous window and sends Ctrl+V.
     Paste,
@@ -28,8 +29,10 @@ pub enum Outcome {
     FocusWindow(isize),
     /// Hide overlay and show a tray toast notification.
     Toast { title: String, text: String },
-    /// Shell command finished with a non-zero exit (overlay should blink).
-    CmdFailed { exit: i32, cmdline: String },
+    /// `>` / Run command. The UI spawns it off the message loop.
+    PendingShell { cmdline: String, admin: bool },
+    /// The command could not be started. The overlay stays up and shows `message`.
+    CmdFailed { message: String },
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +64,10 @@ pub struct Launcher {
     tab_stem: String,
     tab_index: usize,
     clip_preview: Option<(i64, u32, u32, Vec<u8>)>,
+    /// `recents.json`; `None` keeps history in memory only (tests).
+    pub recents_path: Option<std::path::PathBuf>,
+    /// Nested `execute_current` calls (keyword → query) record only once.
+    exec_depth: u32,
 }
 
 impl Launcher {
@@ -93,6 +100,8 @@ impl Launcher {
             tab_stem: String::new(),
             tab_index: 0,
             clip_preview: None,
+            recents_path: None,
+            exec_depth: 0,
         })
     }
 
@@ -118,6 +127,9 @@ impl Launcher {
             }
         };
         let _ = clips.trim_to(clip_history_limit);
+        let recents_path = crate::persist::recents_path();
+        engine.recents = crate::persist::load_recents(&recents_path);
+        refresh_clip_recents(&mut engine.recents, &clips);
         Ok(Self {
             engine,
             todos,
@@ -138,6 +150,8 @@ impl Launcher {
             tab_stem: String::new(),
             tab_index: 0,
             clip_preview: None,
+            recents_path: Some(recents_path),
+            exec_depth: 0,
         })
     }
 
@@ -421,6 +435,43 @@ impl Launcher {
         true
     }
 
+    /// Tab from the prompt, keeping both keyword completion and recent history.
+    ///
+    /// A keyword prefix still completes (`you` → `youtube`; Tab again cycles,
+    /// Shift+Tab goes back). An empty prompt that already lists recents steps
+    /// through those rows — both features want Tab there, and the list is what
+    /// is on screen. With no history, empty Tab still restores the last keyword.
+    /// Otherwise Tab takes the ghost completion; Shift+Tab, or no ghost, steps
+    /// through the rows.
+    pub fn handle_tab(&mut self, reverse: bool) {
+        if self.keyword_tab_applies() && self.tab_complete(reverse) {
+            return;
+        }
+        if !self.composing() && (reverse || !self.accept_completion()) {
+            self.cycle_selection(reverse);
+            self.ensure_file_scroll();
+        }
+    }
+
+    /// Keyword completion owns Tab, except on an empty home list that has history.
+    fn keyword_tab_applies(&self) -> bool {
+        if self.composing() {
+            return false;
+        }
+        if crate::search::is_home_query(&self.query) && self.hits.iter().any(is_recent_hit) {
+            return false;
+        }
+        let Some(typed) = keyword_complete_stem(&self.query) else {
+            return false;
+        };
+        let stem = if self.tab_active {
+            self.tab_stem.as_str()
+        } else {
+            typed.as_str()
+        };
+        !keyword_completions(stem, &self.engine.keywords, self.last_keyword.as_deref()).is_empty()
+    }
+
     fn remember_keyword(&mut self, name: &str) {
         let name = name.trim();
         if name.is_empty() || find_keyword(&self.engine.keywords, name).is_none() {
@@ -466,7 +517,157 @@ impl Launcher {
         self.execute_current()
     }
 
+    /// Run what Enter means right now, and remember it when it launched something.
     pub fn execute_current(&mut self) -> Result<Outcome, String> {
+        let candidate = if self.exec_depth == 0 {
+            self.recent_candidate()
+        } else {
+            None
+        };
+        self.exec_depth += 1;
+        let out = self.execute_current_inner();
+        self.exec_depth -= 1;
+        if let (Some(h), Ok(Outcome::Ran(_) | Outcome::Paste | Outcome::Copied(_))) =
+            (candidate, &out)
+        {
+            self.remember(&h);
+        }
+        out
+    }
+
+    /// What Enter would add to recents: typed keywords, URLs, and `>` lines are
+    /// kept as the text you typed; apps, files, folders, bookmarks, and clips by id.
+    fn recent_candidate(&self) -> Option<Hit> {
+        if self.composing() {
+            return None;
+        }
+        let typed = self.query.trim();
+        let run = |kind: HitKind, sub: &str| {
+            Some(Hit::new(format!("run:{typed}"), typed.to_string(), sub.to_string(), 1.0, kind))
+        };
+        match self.engine.route_str(&self.query) {
+            Route::Keyword { .. } if self.selected > 0 => self.selected_candidate(),
+            Route::Keyword { name, .. } => {
+                find_keyword(&self.engine.keywords, &name)?;
+                run(HitKind::Keyword, "")
+            }
+            Route::Url { .. } => run(HitKind::Keyword, "Open URL"),
+            Route::Shell { .. } => run(HitKind::Shell, "Run command"),
+            Route::Shortcuts { .. }
+            | Route::Launch { .. }
+            | Route::Clip { .. }
+            | Route::Files { .. }
+            | Route::Apps { .. }
+            | Route::Unified { .. }
+            | Route::Recents => self.selected_candidate(),
+            _ => None,
+        }
+    }
+
+    fn selected_candidate(&self) -> Option<Hit> {
+        let h = self.hits.get(self.selected)?;
+        if h.id.starts_with("cmd:")
+            || h.id.starts_with("rec:")
+            || h.id.starts_with("reco:")
+            || h.id == "studio"
+            || h.id == "clip:clear"
+        {
+            return None;
+        }
+        match h.kind {
+            HitKind::Todo | HitKind::Calc | HitKind::Shot => None,
+            HitKind::Keyword if !h.id.starts_with("bm:") && !h.id.starts_with("run:") => {
+                let mut r = h.clone();
+                r.id = format!("run:{}", h.title.trim());
+                Some(r)
+            }
+            _ => Some(h.clone()),
+        }
+    }
+
+    /// Move `h` to the front of recents and write `recents.json`.
+    pub fn remember(&mut self, h: &Hit) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.engine.recents.touch(h, now);
+        self.save_recents();
+    }
+
+    fn save_recents(&self) {
+        if let Some(p) = &self.recents_path {
+            let _ = crate::persist::save_recents(p, &self.engine.recents);
+        }
+    }
+
+    /// Delete on a recent row: forget it (the app/file/clip itself is untouched).
+    pub fn forget_selected_recent(&mut self) -> bool {
+        let Some(h) = self.hits.get(self.selected).cloned() else {
+            return false;
+        };
+        if !is_recent_hit(&h) || !self.engine.recents.remove(&h.id) {
+            return false;
+        }
+        self.save_recents();
+        let sel = self.selected;
+        let q = self.query.clone();
+        let caret = self.caret;
+        self.set_query_keep_caret(&q, caret);
+        self.selected = sel.min(self.hits.len().saturating_sub(1));
+        true
+    }
+
+    /// Ghost text after the prompt, from history. Only with the caret at the end.
+    pub fn inline_completion(&self) -> Option<String> {
+        if self.composing() || self.caret != self.query.chars().count() {
+            return None;
+        }
+        self.engine.completion(&self.query)
+    }
+
+    /// Tab / → at the end: take the ghost text into the prompt.
+    pub fn accept_completion(&mut self) -> bool {
+        let Some(rest) = self.inline_completion() else {
+            return false;
+        };
+        let q = format!("{}{rest}", self.query);
+        self.set_query(&q);
+        true
+    }
+
+    /// Tab / Shift+Tab: step through rows and wrap (home = recent history).
+    pub fn cycle_selection(&mut self, back: bool) {
+        let n = self.hits.len();
+        if n == 0 {
+            return;
+        }
+        self.selected = if back {
+            (self.selected + n - 1) % n
+        } else {
+            (self.selected + 1) % n
+        };
+    }
+
+    /// Footer hint under the rows; home gets one once there is history.
+    pub fn footer(&self) -> Option<String> {
+        if self.hits.first().is_some_and(|h| h.id.starts_with("reco:")) {
+            return Some("↵ open    ↑↓ select    esc hide".to_string());
+        }
+        if !self.composing() && crate::search::is_home_query(&self.query) {
+            return self
+                .hits
+                .iter()
+                .any(is_recent_hit)
+                .then(|| "↵ open    tab next    ↑↓ select    del forget    esc hide".to_string());
+        }
+        if self.inline_completion().is_some() && !self.keyword_tab_applies() {
+            return Some("↵ open    tab complete    ↑↓ select    esc hide".to_string());
+        }
+        crate::search::blade_footer(&self.query, self.composing()).map(str::to_string)
+    }
+
+    fn execute_current_inner(&mut self) -> Result<Outcome, String> {
         let route = self.engine.route_str(&self.query);
         match route {
             Route::Calc { expr } => {
@@ -478,9 +679,21 @@ impl Launcher {
                 Ok(Outcome::Copied(s))
             }
             Route::Shell { cmdline, elevate } => {
-                self.run_action(&ResolvedAction::Shell { cmdline, admin: elevate })
+                if self.dry_run {
+                    self.run_action(&ResolvedAction::Shell {
+                        cmdline,
+                        admin: elevate,
+                    })
+                } else {
+                    // Spawn after the UI lock is dropped, on `katana-spawn`.
+                    Ok(Outcome::PendingShell {
+                        cmdline,
+                        admin: elevate,
+                    })
+                }
             }
             Route::Url { url } => self.run_action(&ResolvedAction::OpenUrl(url)),
+            Route::Keyword { .. } if self.selected > 0 => self.execute_selected_hit(),
             Route::Keyword { name, arg } => {
                 self.remember_keyword(&name);
                 let kw = find_keyword(&self.engine.keywords, &name)
@@ -518,6 +731,10 @@ impl Launcher {
             }
             Route::Todo { rest } => self.execute_todo(&rest),
             Route::Shot { mode } => Ok(Outcome::NeedCapture(mode)),
+            Route::Rec { action } => match action {
+                RecAction::Menu => self.execute_selected_hit(),
+                other => Ok(Outcome::NeedRecord(other)),
+            },
             Route::Settings => Ok(Outcome::OpenStudio("settings")),
             Route::EditKeywords => Ok(Outcome::OpenStudio("shortcuts")),
             Route::EditTodos => Ok(Outcome::OpenStudio("todos")),
@@ -544,6 +761,21 @@ impl Launcher {
             .get(self.selected)
             .cloned()
             .ok_or_else(|| "nothing selected".to_string())?;
+        if let Some(which) = hit.id.strip_prefix("rec:") {
+            let action = match which {
+                "screen" => RecAction::Screen,
+                "region" => RecAction::Region,
+                "stop" => RecAction::Stop,
+                _ => return Err("unknown recording action".into()),
+            };
+            return Ok(Outcome::NeedRecord(action));
+        }
+        if let Some(path) = hit.id.strip_prefix("reco:") {
+            if !self.dry_run {
+                crate::exec::open_in_shell(std::path::Path::new(path))?;
+            }
+            return Ok(Outcome::Ran(format!("open {path}")));
+        }
         if let Some(cmd) = hit.id.strip_prefix("cmd:") {
             if hit.kind == katana_core::HitKind::Shot {
                 return Ok(Outcome::NeedCapture(ShotMode::Region));
@@ -566,6 +798,9 @@ impl Launcher {
             };
             self.update_query(&q);
             return Ok(Outcome::Listed(self.hits.clone()));
+        }
+        if let Some(typed) = hit.id.strip_prefix("run:") {
+            return self.execute_query(typed);
         }
         if let Some(url) = hit.id.strip_prefix("bm:") {
             return self.run_action(&ResolvedAction::OpenUrl(url.to_string()));
@@ -606,10 +841,19 @@ impl Launcher {
                 Ok(Outcome::Listed(self.hits.clone()))
             }
             katana_core::HitKind::Calc => Ok(Outcome::Copied(hit.title)),
-            katana_core::HitKind::Shell => self.run_action(&ResolvedAction::Shell {
-                cmdline: hit.title,
-                admin: false,
-            }),
+            katana_core::HitKind::Shell => {
+                if self.dry_run {
+                    self.run_action(&ResolvedAction::Shell {
+                        cmdline: hit.title,
+                        admin: false,
+                    })
+                } else {
+                    Ok(Outcome::PendingShell {
+                        cmdline: hit.title,
+                        admin: false,
+                    })
+                }
+            }
             katana_core::HitKind::Shot => Ok(Outcome::NeedCapture(ShotMode::Region)),
             katana_core::HitKind::Window => self.execute_window_hit(&hit),
         }
@@ -820,6 +1064,8 @@ impl Launcher {
     pub fn clear_clips(&mut self) -> Result<Outcome, String> {
         let _n = self.clips.clear_all().map_err(|e| e.to_string())?;
         self.clip_preview = None;
+        self.engine.recents.retain(|x| x.kind != HitKind::Clip);
+        self.save_recents();
         self.set_query("/clip");
         Ok(Outcome::Listed(self.hits.clone()))
     }
@@ -841,6 +1087,9 @@ impl Launcher {
             return Err("clip already gone".into());
         }
         self.clip_preview = None;
+        if self.engine.recents.remove(&hit.id) {
+            self.save_recents();
+        }
         let q = if self.query.trim().is_empty() {
             "/clip".into()
         } else {
@@ -861,6 +1110,32 @@ impl Launcher {
 
     pub fn go_home(&mut self) {
         self.set_query("");
+    }
+
+    /// After a recording is saved: two rows, Open file and Open folder.
+    pub fn offer_recording(&mut self, file: &std::path::Path, dir: &std::path::Path) {
+        self.todo_input = None;
+        self.tab_active = false;
+        self.query.clear();
+        self.caret = 0;
+        self.file_scroll = 0;
+        self.hits = vec![
+            Hit::new(
+                format!("reco:{}", file.display()),
+                "Open file",
+                file.display().to_string(),
+                1.0,
+                HitKind::File,
+            ),
+            Hit::new(
+                format!("reco:{}", dir.display()),
+                "Open folder",
+                dir.display().to_string(),
+                1.0,
+                HitKind::File,
+            ),
+        ];
+        self.selected = 0;
     }
 
     /// Step toward home. `true` = caller should hide the overlay.
@@ -1080,22 +1355,71 @@ impl Launcher {
         Some((tw, th, scaled))
     }
 
-    fn run_action(&self, action: &ResolvedAction) -> Result<Outcome, String> {
+    fn run_action(&mut self, action: &ResolvedAction) -> Result<Outcome, String> {
         if self.dry_run {
             return Ok(Outcome::Ran(format!("{action:?}")));
         }
         match action {
             ResolvedAction::Shell { cmdline, admin } => {
-                match crate::exec::run_shell(cmdline, *admin) {
-                    Ok(()) => Ok(Outcome::Ran(format!("shell {cmdline}"))),
-                    Err(exit) => Ok(Outcome::CmdFailed {
-                        exit,
-                        cmdline: cmdline.clone(),
-                    }),
-                }
+                let result = crate::exec::spawn_shell(cmdline, *admin);
+                Ok(self.settle_shell(cmdline, result, false))
             }
             other => Ok(Outcome::Ran(perform(other)?)),
         }
+    }
+
+    /// Apply a detached spawn. `from_async` is the `>` path, which returns here
+    /// after the message loop has already continued.
+    pub(crate) fn settle_shell(
+        &mut self,
+        cmdline: &str,
+        result: Result<(), String>,
+        from_async: bool,
+    ) -> Outcome {
+        let still_here = !from_async || self.prompt_still_runs(cmdline);
+        match result {
+            Ok(()) => {
+                if matches!(
+                    self.engine.route_str(&self.query),
+                    Route::Shell { cmdline: current, .. } if current == cmdline
+                ) {
+                    if let Some(h) = self.recent_candidate() {
+                        self.remember(&h);
+                    }
+                }
+                if still_here {
+                    Outcome::Ran(format!("shell {cmdline}"))
+                } else {
+                    Outcome::Listed(self.hits.clone())
+                }
+            }
+            Err(message) => {
+                if still_here {
+                    self.note_shell_error(&message);
+                }
+                Outcome::CmdFailed { message }
+            }
+        }
+    }
+
+    fn prompt_still_runs(&self, cmdline: &str) -> bool {
+        match self.engine.route_str(&self.query) {
+            Route::Shell { cmdline: current, .. } => current == cmdline,
+            _ => self.hits.get(self.selected).is_some_and(|h| {
+                h.kind == HitKind::Shell && h.title == cmdline
+            }),
+        }
+    }
+
+    fn note_shell_error(&mut self, message: &str) {
+        self.hits = vec![Hit::new(
+            "err:shell",
+            "Couldn't run command",
+            message.to_string(),
+            1.0,
+            HitKind::Shell,
+        )];
+        self.selected = 0;
     }
 
     pub fn ingest_clipboard_text(&mut self, text: &str) -> Result<Option<i64>, String> {
@@ -1147,6 +1471,36 @@ impl Launcher {
         match self.engine.route_str(&self.query) {
             Route::Shot { mode } => mode,
             _ => parse_shot_rest(""),
+        }
+    }
+}
+
+/// `recents.json` keeps no clip text; fill titles from `clipboard.db` and drop
+/// clips that were deleted or trimmed while Katana was closed.
+fn refresh_clip_recents(recents: &mut katana_core::Recents, clips: &ClipStore) {
+    let mut fresh = Vec::new();
+    for x in recents.items() {
+        if x.kind != HitKind::Clip {
+            continue;
+        }
+        let item = x
+            .id
+            .strip_prefix("clip:")
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|id| clips.get(id).ok().flatten());
+        fresh.push((x.id.clone(), item.map(crate::search::clip_hit)));
+    }
+    for (id, hit) in fresh {
+        match hit {
+            Some(h) => {
+                if let Some(x) = recents.get_mut(&id) {
+                    x.title = h.title;
+                    x.subtitle = h.subtitle;
+                }
+            }
+            None => {
+                recents.remove(&id);
+            }
         }
     }
 }
@@ -1245,6 +1599,10 @@ fn folder_hit(name: &str, path: &std::path::Path, score: f32) -> Hit {
 
 pub fn crawl_roots() -> Vec<std::path::PathBuf> {
     let s = crate::persist::Settings::load(&crate::persist::settings_path());
+    crawl_roots_from(&s)
+}
+
+fn crawl_roots_from(s: &crate::persist::Settings) -> Vec<std::path::PathBuf> {
     let mut roots = default_user_roots();
     for p in &s.crawl_folders {
         let pb = std::path::PathBuf::from(p.trim());
@@ -1258,9 +1616,18 @@ pub fn crawl_roots() -> Vec<std::path::PathBuf> {
     roots
 }
 
+fn index_options_from(s: &crate::persist::Settings) -> katana_index::IndexOptions {
+    katana_index::IndexOptions {
+        skip_dirs: s.index_skip_dirs.clone(),
+        index_dotfiles: s.index_dotfiles,
+        max_depth: s.index_max_depth,
+    }
+}
+
 fn user_file_index() -> katana_index::NameIndex {
+    let settings = crate::persist::Settings::load(&crate::persist::settings_path());
     let roots = crawl_roots();
-    let mut idx = katana_index::build_live_index(&roots);
+    let mut idx = katana_index::build_live_index_with(&roots, &index_options_from(&settings));
     for (name, path) in well_known_user_folders() {
         let modified = std::fs::metadata(&path)
             .ok()
@@ -1377,6 +1744,113 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn recents_cycle_on_home_and_complete_while_typing() {
+        let mut l = launch();
+        assert!(l.footer().is_none(), "no history yet: plain home");
+        l.execute_query("g rust lifetimes").unwrap();
+        l.execute_query("g rust").unwrap();
+        l.execute_query("=2+2").unwrap(); // calc is not history
+        l.set_query("");
+        let ids: Vec<_> = l.hits.iter().take(2).map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["run:g rust", "run:g rust lifetimes"], "newest first on home");
+        assert!(l.hits.iter().any(|h| h.id == "cmd:/todo"), "commands stay under recents");
+        assert!(l.footer().unwrap().contains("tab next"));
+        l.cycle_selection(false);
+        assert_eq!(l.selected, 1);
+        l.cycle_selection(true);
+        l.cycle_selection(true);
+        assert_eq!(l.selected, l.hits.len() - 1, "Shift+Tab wraps to the end");
+
+        l.set_query("g r");
+        assert_eq!(l.inline_completion().as_deref(), Some("ust"));
+        assert!(l.accept_completion());
+        assert_eq!(l.query, "g rust");
+        assert_eq!(l.caret, 6);
+        // The keyword row stays first; the longer earlier run sits under it.
+        assert_eq!(l.hits[0].id, "kw:g");
+        assert_eq!(l.hits[1].id, "run:g rust lifetimes");
+        l.selected = 1;
+        match l.execute_current().unwrap() {
+            Outcome::Ran(s) => assert!(s.contains("rust%20lifetimes"), "{s}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(l.engine.recents.items()[0].id, "run:g rust lifetimes");
+        assert_eq!(l.engine.recents.len(), 2, "replay does not duplicate");
+        l.set_query("/k g");
+        assert!(l.inline_completion().is_none(), "no ghost inside / blades");
+    }
+
+    #[test]
+    fn recent_app_ranks_first_and_completes() {
+        let mut l = launch();
+        let code = Hit::new(
+            "app:C:\\Apps\\Code.exe",
+            "Visual Studio Code",
+            "Application",
+            0.4,
+            HitKind::App,
+        );
+        l.hits = vec![code];
+        l.selected = 0;
+        assert!(matches!(l.execute_current(), Ok(Outcome::Ran(_))), "launch records it");
+        l.set_query("vi");
+        assert_eq!(l.hits[0].id, "app:C:\\Apps\\Code.exe", "{:?}", l.hits);
+        assert!(is_recent_hit(&l.hits[0]));
+        assert_eq!(l.inline_completion().as_deref(), Some("sual Studio Code"));
+        l.set_query("code");
+        assert_eq!(l.hits[0].title, "Visual Studio Code", "word prefix also ranks it first");
+        assert!(l.inline_completion().is_none(), "ghost only for a true prefix");
+        l.caret = 1;
+        assert!(l.inline_completion().is_none(), "caret not at end");
+    }
+
+    #[test]
+    fn pasted_clips_join_recents_and_follow_deletes() {
+        let mut l = launch();
+        l.ingest_clipboard_text("ssh rajiv@build-box").unwrap();
+        l.ingest_clipboard_text("other").unwrap();
+        l.set_query("/clip");
+        l.selected = l.hits.iter().position(|h| h.title.starts_with("ssh ")).unwrap();
+        l.execute_current().unwrap();
+        l.set_query("");
+        assert_eq!(l.hits[0].title, "ssh rajiv@build-box");
+        assert_eq!(l.hits[0].kind, HitKind::Clip);
+        l.set_query("ssh");
+        assert_eq!(l.hits[0].kind, HitKind::Clip, "clip type-ahead: {:?}", l.hits);
+        assert!(l.inline_completion().is_none(), "clip text is never ghosted into the prompt");
+        // Deleting the clip in /clip drops it from recents too.
+        l.set_query("/clip ssh");
+        l.selected = 0;
+        l.delete_selected_clip().unwrap();
+        assert!(l.engine.recents.is_empty());
+        l.set_query("");
+        assert!(l.hits.iter().all(|h| !is_recent_hit(h)), "{:?}", l.hits);
+    }
+
+    #[test]
+    fn delete_forgets_a_recent_and_history_survives_restart() {
+        let dir = tmp("recents-disk");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recents.json");
+        {
+            let mut l = launch();
+            l.recents_path = Some(path.clone());
+            l.execute_query("g one").unwrap();
+            l.execute_query("g two").unwrap();
+            l.set_query("");
+            l.selected = 0;
+            assert!(l.forget_selected_recent());
+            assert_eq!(l.hits[0].id, "run:g one");
+            l.selected = l.hits.iter().position(|h| h.id == "cmd:/todo").unwrap();
+            assert!(!l.forget_selected_recent(), "commands are not history");
+        }
+        let back = crate::persist::load_recents(&path);
+        let ids: Vec<_> = back.items().iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["run:g one"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1554,6 +2028,50 @@ mod tests {
             .unwrap();
         match l.execute_current().unwrap() {
             Outcome::Copied(s) => assert!(s.contains("paste-me"), "{s}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rec_menu_starts_and_stops() {
+        let mut l = launch();
+        l.set_query("/rec");
+        let titles: Vec<_> = l.hits.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Record full screen", "Record region", "Stop recording"]
+        );
+        assert_eq!(
+            crate::search::row_detail(&l.hits[0]),
+            "H.264 MP4 · monitor under the cursor"
+        );
+        match l.execute_current().unwrap() {
+            Outcome::NeedRecord(RecAction::Screen) => {}
+            other => panic!("{other:?}"),
+        }
+        l.set_query("/rec");
+        l.selected = 1;
+        match l.execute_current().unwrap() {
+            Outcome::NeedRecord(RecAction::Region) => {}
+            other => panic!("{other:?}"),
+        }
+        match l.execute_query("/rec stop").unwrap() {
+            Outcome::NeedRecord(RecAction::Stop) => {}
+            other => panic!("{other:?}"),
+        }
+        match l.execute_query("/record region").unwrap() {
+            Outcome::NeedRecord(RecAction::Region) => {}
+            other => panic!("{other:?}"),
+        }
+        l.offer_recording(
+            std::path::Path::new(r"C:\Users\A\Videos\Katana\Katana-20261126-014507.mp4"),
+            std::path::Path::new(r"C:\Users\A\Videos\Katana"),
+        );
+        assert_eq!(l.hits[0].title, "Open file");
+        assert_eq!(l.hits[1].title, "Open folder");
+        assert!(l.footer().unwrap().contains("open"));
+        match l.execute_current().unwrap() {
+            Outcome::Ran(s) => assert!(s.contains("Katana-20261126-014507.mp4"), "{s}"),
             other => panic!("{other:?}"),
         }
     }
@@ -1971,5 +2489,159 @@ mod tests {
         l.set_query("g rust");
         assert!(!l.tab_complete(false));
         assert_eq!(l.query, "g rust");
+    }
+
+    #[test]
+    fn tab_key_cycles_recents_and_still_completes_keywords() {
+        let mut l = launch();
+        l.execute_query("g rust lifetimes").unwrap();
+        l.execute_query("youtube").unwrap();
+        l.set_query("");
+        assert!(l.hits.iter().any(is_recent_hit));
+        // History is on screen, so Tab walks it instead of inserting the last keyword.
+        l.handle_tab(false);
+        assert_eq!(l.query, "");
+        assert_eq!(l.selected, 1);
+        l.handle_tab(true);
+        assert_eq!(l.selected, 0);
+
+        l.set_query("g r");
+        assert_eq!(l.inline_completion().as_deref(), Some("ust lifetimes"));
+        l.handle_tab(false);
+        assert_eq!(l.query, "g rust lifetimes");
+
+        l.set_query("you");
+        l.handle_tab(false);
+        assert_eq!(l.query, "youtube ");
+        l.set_query("g");
+        l.handle_tab(false);
+        assert_eq!(l.query, "g ");
+        l.handle_tab(false);
+        assert_eq!(l.query, "gh ", "a second Tab cycles keyword matches");
+
+        // No history: empty Tab still restores the last keyword.
+        l.set_query("");
+        while l.forget_selected_recent() {}
+        l.set_query("");
+        assert!(l.hits.iter().all(|h| !is_recent_hit(h)));
+        l.handle_tab(false);
+        assert_eq!(l.query, "youtube ");
+    }
+
+    #[test]
+    fn file_index_options_follow_settings() {
+        let mut s = crate::persist::Settings::default();
+        assert!(
+            !s.index_skip_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("target")),
+            "default settings must not hide target/"
+        );
+        s.index_skip_dirs = vec!["Keep-Out".into()];
+        s.index_dotfiles = false;
+        s.index_max_depth = 7;
+        let opts = super::index_options_from(&s);
+        assert_eq!(opts.skip_dirs, vec!["Keep-Out".to_string()]);
+        assert!(!opts.index_dotfiles);
+        assert_eq!(opts.max_depth, 7);
+    }
+
+    fn launch_live() -> Launcher {
+        let dir = tmp("live");
+        std::fs::create_dir_all(&dir).unwrap();
+        Launcher::open(
+            &dir.join("t.db"),
+            &dir.join("c.db"),
+            katana_index::NameIndex::new(),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn greater_than_powershell_does_not_run_on_enter() {
+        let mut l = launch_live();
+        l.set_query(">powershell");
+        assert_eq!(l.hits[0].subtitle, "Run command");
+        let started = std::time::Instant::now();
+        match l.execute_current().unwrap() {
+            Outcome::PendingShell { cmdline, admin } => {
+                assert_eq!(cmdline, "powershell");
+                assert!(!admin);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "Enter blocked: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn run_command_miss_shows_an_error_row_quickly() {
+        let mut l = launch_live();
+        let started = std::time::Instant::now();
+        match l.execute_query("> katana-missing-cmd-zzzy").unwrap() {
+            Outcome::PendingShell { cmdline, admin } => {
+                assert!(!admin);
+                let result = crate::exec::spawn_shell(&cmdline, admin);
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(2),
+                    "{:?}",
+                    started.elapsed()
+                );
+                match l.settle_shell(&cmdline, result, true) {
+                    Outcome::CmdFailed { message } => {
+                        assert!(message.contains("not found"), "{message}");
+                        assert!(message.contains("katana-missing-cmd-zzzy"), "{message}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert_eq!(l.hits[0].title, "Couldn't run command");
+                assert!(
+                    l.hits[0].subtitle.contains("not found"),
+                    "{}",
+                    l.hits[0].subtitle
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "spawns a #!/bin/sh script; Unix-only")]
+    fn run_command_spawn_returns_before_the_child_exits() {
+        let dir = tmp("sleep");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("katana-launch-sleep");
+        std::fs::write(&script, "#!/bin/sh\nsleep 8\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut l = launch_live();
+        let q = format!(">{}", script.display());
+        let started = std::time::Instant::now();
+        match l.execute_query(&q).unwrap() {
+            Outcome::PendingShell { cmdline, admin } => {
+                let result = crate::exec::spawn_shell(&cmdline, admin);
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(2),
+                    "spawn blocked: {:?}",
+                    started.elapsed()
+                );
+                assert!(result.is_ok(), "{result:?}");
+                assert!(matches!(
+                    l.settle_shell(&cmdline, result, true),
+                    Outcome::Ran(_)
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "katana-launch-sleep"])
+            .status();
     }
 }

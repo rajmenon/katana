@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use katana_core::{default_keywords, Keyword};
+use katana_core::{default_keywords, HitKind, Keyword, RecentItem, Recents, RECENTS_CAP};
 use serde::{Deserialize, Serialize};
 
 pub fn data_dir() -> PathBuf {
@@ -19,6 +19,121 @@ pub fn keywords_path() -> PathBuf {
 
 pub fn settings_path() -> PathBuf {
     data_dir().join("config.toml")
+}
+
+pub fn recents_path() -> PathBuf {
+    data_dir().join("recents.json")
+}
+
+/// One remembered item on disk. Clip rows keep only the clip id: the text
+/// stays in `clipboard.db`, so clearing clipboard history also clears it here.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecentSer {
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    subtitle: String,
+    kind: String,
+    #[serde(default)]
+    is_dir: bool,
+    #[serde(default)]
+    type_name: Option<String>,
+    #[serde(default)]
+    used_at: u64,
+    #[serde(default = "one")]
+    uses: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct RecentFile {
+    #[serde(default)]
+    recent: Vec<RecentSer>,
+}
+
+fn kind_name(k: HitKind) -> &'static str {
+    match k {
+        HitKind::Keyword => "keyword",
+        HitKind::App => "app",
+        HitKind::Todo => "todo",
+        HitKind::Clip => "clip",
+        HitKind::File => "file",
+        HitKind::Calc => "calc",
+        HitKind::Shell => "shell",
+        HitKind::Shot => "shot",
+        HitKind::Window => "window",
+    }
+}
+
+fn kind_from_name(s: &str) -> Option<HitKind> {
+    Some(match s {
+        "keyword" => HitKind::Keyword,
+        "app" => HitKind::App,
+        "clip" => HitKind::Clip,
+        "file" => HitKind::File,
+        "shell" => HitKind::Shell,
+        _ => return None,
+    })
+}
+
+/// Missing or broken file = empty history (never an error on startup).
+pub fn load_recents(path: &Path) -> Recents {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Recents::default();
+    };
+    let Ok(file) = serde_json::from_str::<RecentFile>(&raw) else {
+        return Recents::default();
+    };
+    let items = file
+        .recent
+        .into_iter()
+        .filter_map(|r| {
+            Some(RecentItem {
+                kind: kind_from_name(&r.kind)?,
+                id: r.id,
+                title: r.title,
+                subtitle: r.subtitle,
+                is_dir: r.is_dir,
+                type_name: r.type_name,
+                used_at: r.used_at,
+                uses: r.uses.max(1),
+            })
+        })
+        .collect();
+    Recents::from_items(items, RECENTS_CAP)
+}
+
+pub fn save_recents(path: &Path, recents: &Recents) -> Result<(), String> {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let file = RecentFile {
+        recent: recents
+            .items()
+            .iter()
+            .map(|x| {
+                let clip = x.kind == HitKind::Clip;
+                RecentSer {
+                    id: x.id.clone(),
+                    title: if clip { String::new() } else { x.title.clone() },
+                    subtitle: if clip { String::new() } else { x.subtitle.clone() },
+                    kind: kind_name(x.kind).into(),
+                    is_dir: x.is_dir,
+                    type_name: x.type_name.clone(),
+                    used_at: x.used_at,
+                    uses: x.uses,
+                }
+            })
+            .collect(),
+    };
+    let raw = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, raw).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,6 +161,21 @@ pub struct Settings {
     /// Restore modified window topmost/opacity state when Katana exits. Default true.
     #[serde(default = "default_true")]
     pub restore_windows_on_exit: bool,
+    /// Global hotkey that toggles screen recording. Default Ctrl+Alt+R.
+    #[serde(default = "default_rec_hotkey")]
+    pub rec_hotkey: String,
+    /// Capture frame rate. Clamped to 1..=60; 0 or a missing key is 30.
+    #[serde(default = "default_rec_fps")]
+    pub rec_fps: u32,
+    /// WASAPI loopback of the default speakers. Off unless set.
+    #[serde(default)]
+    pub rec_audio_system: bool,
+    /// Default microphone. Off unless set.
+    #[serde(default)]
+    pub rec_audio_mic: bool,
+    /// Folder for MP4s. Empty uses `%USERPROFILE%\Videos\Katana`.
+    #[serde(default)]
+    pub rec_output_dir: String,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default = "default_true")]
@@ -53,6 +183,18 @@ pub struct Settings {
     /// Extra folders to walk for Explorer-style file search (name/size/type).
     #[serde(default)]
     pub crawl_folders: Vec<String>,
+    /// Directory names `/f` does not enter. Missing from config uses
+    /// [`katana_index::default_index_skip_dirs`]. An explicit empty list walks
+    /// every directory. `target` is not a default, so `target/release/*.exe`
+    /// under an indexed root is searchable. Extensions are never filtered.
+    #[serde(default = "default_index_skip_dirs")]
+    pub index_skip_dirs: Vec<String>,
+    /// Index file and folder names that start with `.`.
+    #[serde(default = "default_true")]
+    pub index_dotfiles: bool,
+    /// How many directory levels under each index root `/f` walks (clamped 1–64).
+    #[serde(default = "default_index_max_depth")]
+    pub index_max_depth: u8,
     /// Max clipboard history items. Oldest unpinned clips are dropped.
     #[serde(default = "default_clip_history_limit")]
     pub clip_history_limit: usize,
@@ -124,6 +266,23 @@ pub fn clamp_opacity_step(n: u8) -> u8 {
     n.clamp(5, 25)
 }
 
+fn default_rec_hotkey() -> String {
+    "ctrl+alt+r".into()
+}
+
+fn default_rec_fps() -> u32 {
+    30
+}
+
+/// `0` means "use the default". Anything else is clamped to 1..=60.
+pub fn clamp_rec_fps(n: u32) -> u32 {
+    if n == 0 {
+        default_rec_fps()
+    } else {
+        n.clamp(1, 60)
+    }
+}
+
 pub const HK_ALT: u32 = 0x0001;
 pub const HK_CTRL: u32 = 0x0002;
 pub const HK_SHIFT: u32 = 0x0004;
@@ -187,6 +346,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_index_skip_dirs() -> Vec<String> {
+    katana_index::default_index_skip_dirs()
+}
+
+fn default_index_max_depth() -> u8 {
+    katana_index::DEFAULT_INDEX_MAX_DEPTH
+}
+
+pub fn clamp_index_max_depth(n: u8) -> u8 {
+    n.clamp(1, 64)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -198,9 +369,17 @@ impl Default for Settings {
             opacity_up_hotkey: default_opacity_up_hotkey(),
             opacity_step: default_opacity_step(),
             restore_windows_on_exit: true,
+            rec_hotkey: default_rec_hotkey(),
+            rec_fps: default_rec_fps(),
+            rec_audio_system: false,
+            rec_audio_mic: false,
+            rec_output_dir: String::new(),
             autostart: false,
             save_shots: true,
             crawl_folders: Vec::new(),
+            index_skip_dirs: default_index_skip_dirs(),
+            index_dotfiles: true,
+            index_max_depth: default_index_max_depth(),
             clip_history_limit: default_clip_history_limit(),
             last_keyword: String::new(),
         }
@@ -225,6 +404,86 @@ pub fn next_shot_path() -> PathBuf {
     dir.join(format!("Katana-{secs}.png"))
 }
 
+/// Local calendar fields used in `Katana-YYYYMMDD-HHMMSS.mp4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecStamp {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+pub fn rec_filename(stamp: RecStamp) -> String {
+    format!(
+        "Katana-{:04}{:02}{:02}-{:02}{:02}{:02}.mp4",
+        stamp.year, stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second
+    )
+}
+
+/// Empty `configured` is `%USERPROFILE%\Videos\Katana`.
+pub fn rec_dir_from_setting(configured: &str) -> PathBuf {
+    let t = configured.trim();
+    if !t.is_empty() {
+        return PathBuf::from(t);
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        if !home.is_empty() {
+            return PathBuf::from(home).join("Videos").join("Katana");
+        }
+    }
+    data_dir().join("videos")
+}
+
+/// `dir/Katana-YYYYMMDD-HHMMSS.mp4`, or `…-2.mp4` when that name is taken.
+pub fn rec_output_path(dir: &Path, stamp: RecStamp) -> PathBuf {
+    let base = rec_filename(stamp);
+    let first = dir.join(&base);
+    if !first.exists() {
+        return first;
+    }
+    let stem = base.trim_end_matches(".mp4");
+    for n in 2..1000 {
+        let path = dir.join(format!("{stem}-{n}.mp4"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    dir.join(format!("{stem}-{}.mp4", std::process::id()))
+}
+
+#[cfg(windows)]
+pub fn local_rec_stamp() -> RecStamp {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        millis: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(out: *mut SystemTime);
+    }
+    let mut t = std::mem::MaybeUninit::<SystemTime>::uninit();
+    unsafe {
+        GetLocalTime(t.as_mut_ptr());
+        let t = t.assume_init();
+        RecStamp {
+            year: t.year as i32,
+            month: t.month as u32,
+            day: t.day as u32,
+            hour: t.hour as u32,
+            minute: t.minute as u32,
+            second: t.second as u32,
+        }
+    }
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
@@ -233,6 +492,14 @@ impl Settings {
         let mut s: Self = toml::from_str(&raw).unwrap_or_default();
         s.clip_history_limit = clamp_clip_history_limit(s.clip_history_limit);
         s.opacity_step = clamp_opacity_step(s.opacity_step);
+        s.index_max_depth = clamp_index_max_depth(s.index_max_depth);
+        s.index_skip_dirs = s
+            .index_skip_dirs
+            .into_iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect();
+        s.rec_fps = clamp_rec_fps(s.rec_fps);
         s
     }
 
@@ -457,6 +724,29 @@ mod tests {
     }
 
     #[test]
+    fn recents_roundtrip_keeps_order_and_drops_clip_text() {
+        use katana_core::Hit;
+        let dir = tmp("recents");
+        let path = dir.join("recents.json");
+        let mut r = Recents::default();
+        r.touch(&Hit::new("app:C:\\Code.exe", "Visual Studio Code", "Application", 1.0, HitKind::App), 10);
+        r.touch(&Hit::new("clip:7", "my secret paste", "text", 1.0, HitKind::Clip), 11);
+        r.touch(&Hit::new("run:g rust", "g rust", "keyword", 1.0, HitKind::Keyword), 12);
+        save_recents(&path, &r).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("my secret paste"), "clip text stays in clipboard.db");
+        let back = load_recents(&path);
+        let ids: Vec<_> = back.items().iter().map(|x| x.id.as_str()).collect();
+        assert_eq!(ids, ["run:g rust", "clip:7", "app:C:\\Code.exe"]);
+        assert_eq!(back.items()[2].title, "Visual Studio Code");
+        assert_eq!(back.items()[1].kind, HitKind::Clip);
+        fs::write(&path, "not json").unwrap();
+        assert!(load_recents(&path).is_empty());
+        assert!(load_recents(&dir.join("missing.json")).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn settings_roundtrip() {
         let dir = tmp("cfg");
         fs::create_dir_all(&dir).unwrap();
@@ -470,9 +760,17 @@ mod tests {
             opacity_up_hotkey: "win+alt+up".into(),
             opacity_step: 15,
             restore_windows_on_exit: false,
+            rec_hotkey: "ctrl+alt+r".into(),
+            rec_fps: 30,
+            rec_audio_system: false,
+            rec_audio_mic: false,
+            rec_output_dir: String::new(),
             autostart: true,
             save_shots: true,
             crawl_folders: vec![r"C:\src".into()],
+            index_skip_dirs: katana_index::default_index_skip_dirs(),
+            index_dotfiles: true,
+            index_max_depth: katana_index::DEFAULT_INDEX_MAX_DEPTH,
             clip_history_limit: 50,
             last_keyword: "g".into(),
         };
@@ -494,9 +792,51 @@ mod tests {
         assert_eq!(Settings::load(&p).opacity_up_hotkey, "win+alt+up");
         assert_eq!(Settings::load(&p).opacity_step, 10);
         assert!(Settings::load(&p).restore_windows_on_exit);
+        assert_eq!(Settings::load(&p).rec_hotkey, "ctrl+alt+r");
+        assert_eq!(Settings::load(&p).rec_fps, 30);
+        assert!(!Settings::load(&p).rec_audio_system);
+        assert!(!Settings::load(&p).rec_audio_mic);
+        assert!(Settings::load(&p).rec_output_dir.is_empty());
         assert!(Settings::default().save_shots);
         assert_eq!(Settings::load(&p).clip_history_limit, 100);
         assert!(Settings::load(&p).last_keyword.is_empty());
+        let defaults = Settings::load(&p);
+        assert!(defaults.index_dotfiles);
+        assert_eq!(defaults.index_max_depth, katana_index::DEFAULT_INDEX_MAX_DEPTH);
+        assert!(defaults.index_skip_dirs.iter().any(|d| d == "node_modules"));
+        assert!(!defaults
+            .index_skip_dirs
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case("target")));
+    }
+
+    #[test]
+    fn index_skip_list_can_be_cleared_or_clamped() {
+        let dir = tmp("idx-cfg");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "index_skip_dirs = []\nindex_dotfiles = false\nindex_max_depth = 0\n",
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert!(
+            s.index_skip_dirs.is_empty(),
+            "explicit empty list is not the defaults"
+        );
+        assert!(!s.index_dotfiles);
+        assert_eq!(s.index_max_depth, 1);
+        fs::write(
+            &path,
+            "index_max_depth = 200\nindex_skip_dirs = [\" keep-out \", \"\"]\n",
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.index_max_depth, 64);
+        assert_eq!(s.index_skip_dirs, vec!["keep-out".to_string()]);
+        assert!(s.index_dotfiles, "missing index_dotfiles stays on");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -569,6 +909,12 @@ mod tests {
         assert_eq!(vk3, 0x20);
         assert_eq!(m3 & HK_ALT, HK_ALT);
         assert_eq!(m3 & HK_WIN, 0);
+        let (m4, vk4) = parse_hotkey("ctrl+alt+r").unwrap();
+        assert_eq!(vk4, b'R' as u32);
+        assert_eq!(m4 & HK_CTRL, HK_CTRL);
+        assert_eq!(m4 & HK_ALT, HK_ALT);
+        assert_eq!(m4 & HK_SHIFT, 0);
+        assert_eq!(m4 & HK_WIN, 0);
         assert!(parse_hotkey("nope").is_none());
     }
 
@@ -599,6 +945,71 @@ mod tests {
         assert_eq!(parse_hotkey("win+alt+[").unwrap().1, 0xDB);
         assert_eq!(parse_hotkey("win+alt+]").unwrap().1, 0xDD);
         assert!(parse_hotkey("win+alt+").is_none());
+    }
+
+    #[test]
+    fn rec_settings_parse_and_clamp_fps() {
+        let dir = tmp("rec-cfg");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            r#"
+hotkey = "alt+space"
+rec_hotkey = "ctrl+shift+r"
+rec_fps = 24
+rec_audio_system = true
+rec_audio_mic = false
+rec_output_dir = "D:\\Captures"
+"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.rec_hotkey, "ctrl+shift+r");
+        assert_eq!(s.rec_fps, 24);
+        assert!(s.rec_audio_system);
+        assert!(!s.rec_audio_mic);
+        assert_eq!(s.rec_output_dir, r"D:\Captures");
+        fs::write(&path, "rec_fps = 0\n").unwrap();
+        assert_eq!(Settings::load(&path).rec_fps, 30);
+        fs::write(&path, "rec_fps = 120\n").unwrap();
+        assert_eq!(Settings::load(&path).rec_fps, 60);
+        assert_eq!(clamp_rec_fps(1), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rec_filename_and_collision() {
+        let stamp = RecStamp {
+            year: 2026,
+            month: 11,
+            day: 26,
+            hour: 1,
+            minute: 45,
+            second: 7,
+        };
+        assert_eq!(rec_filename(stamp), "Katana-20261126-014507.mp4");
+        let dir = tmp("rec-name");
+        fs::create_dir_all(&dir).unwrap();
+        let first = rec_output_path(&dir, stamp);
+        assert_eq!(first.file_name().unwrap(), "Katana-20261126-014507.mp4");
+        fs::write(&first, b"x").unwrap();
+        let second = rec_output_path(&dir, stamp);
+        assert_eq!(
+            second.file_name().unwrap(),
+            "Katana-20261126-014507-2.mp4"
+        );
+        assert_eq!(
+            rec_dir_from_setting(r"D:\Captures"),
+            PathBuf::from(r"D:\Captures")
+        );
+        let fallback = rec_dir_from_setting("  ");
+        let shown = fallback.to_string_lossy();
+        assert!(
+            shown.contains("Katana") || shown.ends_with("videos"),
+            "{shown}"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
